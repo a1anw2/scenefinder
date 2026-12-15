@@ -215,6 +215,18 @@ The daemon bundles both sides into a single instance:
 On `SIGINT`/`SIGTERM` the daemon flushes any pending scene batch, closes the HTTP server, and
 removes the lock file.
 
+To keep it running across reboots, install [deploy/scenefinder.service](deploy/scenefinder.service)
+as a systemd user service (no root needed). Edit `WorkingDirectory` and the node path in
+`ExecStart` for your machine, then:
+
+```bash
+cp deploy/scenefinder.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now scenefinder
+loginctl enable-linger "$USER"     # start at boot without logging in
+journalctl --user -u scenefinder -f
+```
+
 ### Status page
 
 ```bash

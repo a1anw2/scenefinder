@@ -1,0 +1,29 @@
+# systemd user service for the scenefinder daemon (MCP/image server + nightly indexer).
+#
+# Install as the user that owns the checkout (no root needed):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/scenefinder.service ~/.config/systemd/user/
+#   # edit WorkingDirectory and the node path in ExecStart to match this machine
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now scenefinder
+#   loginctl enable-linger "$USER"   # start at boot without a login session
+#
+# Logs: journalctl --user -u scenefinder -f
+[Unit]
+Description=scenefinder indexing daemon and MCP/image server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/scenefinder
+Environment=NODE_ENV=production
+ExecStart=/home/garage/.nvm/versions/node/v26.15.0/bin/node /opt/scenefinder/node_modules/tsx/dist/cli.mjs src/daemon.ts
+# SIGTERM makes the daemon flush pending scenes and failed frames, then release its lock.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
