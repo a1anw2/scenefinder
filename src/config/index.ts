@@ -60,6 +60,9 @@ export interface AppConfig {
         inputPath: string;
         outputDir: string;
         captureInterval: number; // seconds
+        // Decode only keyframes during indexing (-skip_frame nokey): each captured frame is the
+        // keyframe at or before its slot instead of the exact instant, for a fraction of the CPU.
+        keyframesOnly: boolean;
     };
     server: {
         host: string; // bind address, e.g. '0.0.0.0'
@@ -129,6 +132,7 @@ const defaults: AppConfig = {
         inputPath: './input/video.mp4',
         outputDir: './output/frames',
         captureInterval: 20,
+        keyframesOnly: true,
     },
     server: {
         host: '0.0.0.0',

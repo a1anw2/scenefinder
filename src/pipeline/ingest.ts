@@ -460,6 +460,12 @@ async function runExtraction(movie: QueuedMovie): Promise<void> {
     const interval = config.ffmpeg.captureInterval;
     const startSeconds = frameNumberOffset(movie.startNumber);
     const seekArgs = startSeconds > 0 ? ['-ss', String(startSeconds)] : [];
+    // Decode keyframes only: the fps filter then fills each interval slot with the latest
+    // keyframe, so frame n still sits at (n - 1) * captureInterval, give or take the keyframe
+    // spacing. Far cheaper than decoding every frame only to keep one in hundreds.
+    const keyframeArgs = config.ffmpeg.keyframesOnly
+        ? ['-skip_frame', 'nokey']
+        : [];
     const numberArgs =
         movie.startNumber > 1
             ? ['-start_number', String(movie.startNumber)]
@@ -472,6 +478,7 @@ async function runExtraction(movie: QueuedMovie): Promise<void> {
         await fs.rm(movie.dir, { recursive: true, force: true });
         await fs.mkdir(movie.dir, { recursive: true });
         const ffmpeg = spawn(config.ffmpeg.path, [
+            ...keyframeArgs,
             ...seekArgs,
             '-i',
             movie.videoPath,

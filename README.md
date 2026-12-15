@@ -100,6 +100,7 @@ cp config-sample.json config.json
 | `media.root` | Mount root that stored `_movies/<year>/<name>` video keys are resolved against to find files for FFmpeg (required for frame extraction/search) |
 | `ffmpeg.path` | Path to the FFmpeg binary |
 | `ffmpeg.captureInterval` | Seconds between extracted frames (lower = more detail, slower) |
+| `ffmpeg.keyframesOnly` | Decode only keyframes when indexing (default true). Each frame is the keyframe at or before its slot, usually a few seconds early, and extraction uses about 1/40 of the CPU of a full decode |
 | `ffmpeg.outputDir` | Where extracted frames are written during indexing |
 | `lancedb.path` | Path to the LanceDB vector database file |
 | `lancedb.batchSize` | Scenes per batched LanceDB write |
