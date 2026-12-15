@@ -125,6 +125,10 @@ async function main() {
         }),
     });
 
+    // Set by the signal handler below. The pass loop checks it so a stop doesn't start the next
+    // movie or log the one ffmpeg was cut off on as a failure.
+    let shuttingDown = false;
+
     const runIndexingPass = async (reason: string) => {
         if (runtime.passRunning) {
             console.warn(
@@ -182,6 +186,9 @@ async function main() {
             runtime.currentCount = videos.length;
             let processed = 0;
             for (const [i, videoPath] of videos.entries()) {
+                if (shuttingDown) {
+                    break;
+                }
                 runtime.currentIndex = i + 1;
                 runtime.currentVideo = videoPath;
                 try {
@@ -200,6 +207,12 @@ async function main() {
                         stats.failed++;
                     }
                 } catch (error) {
+                    if (shuttingDown) {
+                        console.log(
+                            `[${reason}] ${path.basename(videoPath)} interrupted by shutdown — it resumes on the next start.`,
+                        );
+                        break;
+                    }
                     stats.failed++;
                     console.error(
                         `[${reason}] Failed to process ${path.basename(videoPath)}:`,
@@ -207,6 +220,10 @@ async function main() {
                     );
                 }
                 processed++;
+            }
+            if (shuttingDown) {
+                // The signal handler flushes pending scenes and exits.
+                return;
             }
             await flushPending();
             if (hasWrittenScenes()) {
@@ -257,7 +274,6 @@ async function main() {
     }
     scheduleNextPass();
 
-    let shuttingDown = false;
     const shutdown = (signal: string) => {
         if (shuttingDown) {
             return;

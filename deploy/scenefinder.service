@@ -21,6 +21,10 @@ Environment=NODE_ENV=production
 ExecStart=/home/garage/.nvm/versions/node/v26.15.0/bin/node /opt/scenefinder/node_modules/tsx/dist/cli.mjs src/daemon.ts
 # SIGTERM makes the daemon flush pending scenes and failed frames, then release its lock.
 KillSignal=SIGTERM
+# Signal only the main process on stop. With the default (control-group), ffmpeg is killed at
+# the same moment and the daemon logs the movie as failed while shutting down; with mixed,
+# leftover children are killed only after the daemon has exited.
+KillMode=mixed
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=30
