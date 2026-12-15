@@ -15,7 +15,7 @@ import sharp from 'sharp';
 import { config } from '../config/index.js';
 import { ImageProcessor, resizeFrame } from './image-processor.js';
 import { lmStudioClient, isCreditsDescription } from './lm-studio.js';
-import { LanceDBClient } from './lancedb.js';
+import { LanceDBClient, type CompletionMarker } from './lancedb.js';
 import { generateEmbedding } from './embedding.js';
 import {
     normalizeVideoPath,
@@ -73,6 +73,13 @@ export interface PendingScene {
 
 let currentDb: LanceDBClient | null = null;
 let currentBatch: PendingScene[] | null = null;
+/**
+ * The movie in progress and the frame offsets still to retry for it: frames recorded as failed
+ * by an earlier run that this run has not reached yet, plus frames that failed in this run.
+ * flushPending saves it when a run is interrupted, so those frames are retried next time instead
+ * of being left behind the resume point for good.
+ */
+let currentFailures: { videoKey: string; offsets: Set<number> } | null = null;
 let wroteAnyScenes = false;
 
 async function safeFlush(
@@ -97,10 +104,25 @@ async function safeFlush(
     }
 }
 
-/** Flush any scenes described but not yet written (e.g. from a signal handler). */
+/**
+ * Flush any scenes described but not yet written, and save the movie's frames still to retry
+ * (e.g. from a signal handler).
+ */
 export async function flushPending() {
     if (currentDb && currentBatch && currentBatch.length > 0) {
         await safeFlush(currentDb, currentBatch);
+    }
+    if (currentDb && currentFailures) {
+        const { videoKey, offsets } = currentFailures;
+        currentFailures = null;
+        try {
+            await currentDb.recordFailedFrames(videoKey, Array.from(offsets));
+        } catch (error) {
+            console.error(
+                `  Failed to record failed frames for ${path.basename(videoKey)} on shutdown:`,
+                error instanceof Error ? error.message : String(error),
+            );
+        }
     }
 }
 
@@ -240,6 +262,15 @@ function parseFrameNumber(file: string): number {
     return parseInt(match[1], 10);
 }
 
+/**
+ * Position of an extracted frame in the movie, in seconds. ffmpeg's fps filter emits its first
+ * frame at 0 s, so frame_0001 sits at 0, not at one captureInterval: using the raw frame number
+ * would shift every stored time (scene starts, resume points, /image seeks) one interval late.
+ */
+function frameOffsetSeconds(file: string): number {
+    return (parseFrameNumber(file) - 1) * config.ffmpeg.captureInterval;
+}
+
 /** What one frame contributed to the segment being built. */
 type FrameOutcome =
     | { kind: 'nearDuplicate'; offsetSeconds: number }
@@ -250,7 +281,7 @@ type FrameOutcome =
           embedding: number[];
       }
     | { kind: 'skipped' }
-    | { kind: 'error' };
+    | { kind: 'error'; offsetSeconds: number };
 
 async function processFrame(
     file: string,
@@ -264,8 +295,7 @@ async function processFrame(
 ): Promise<FrameOutcome> {
     const inputPath = path.join(outputDir, file);
     const resizedPath = inputPath.replace('.jpg', '_resized.jpg');
-    const offsetSeconds =
-        parseFrameNumber(file) * config.ffmpeg.captureInterval;
+    const offsetSeconds = frameOffsetSeconds(file);
     try {
         await resizeFrame(inputPath, resizedPath);
         const signature = await frameSignature(resizedPath);
@@ -275,8 +305,11 @@ async function processFrame(
             prevDescription != null &&
             meanAbsDiff(signature, context.signature) <
                 config.ingest.duplicateThreshold;
-        context.signature = signature;
+        // Context fields are committed only on outcomes that actually succeeded. Updating them
+        // eagerly would pair a frame whose describe/embed call failed with an older frame's
+        // description on the next iteration.
         if (nearDuplicate && prevDescription != null) {
+            context.signature = signature;
             // Static scene: reuse the previous description instead of another vision call.
             if (isCreditsDescription(prevDescription)) {
                 console.log(
@@ -297,14 +330,17 @@ async function processFrame(
             offsetSeconds,
             movieContext,
         );
-        context.description = desc;
         if (isCreditsDescription(desc)) {
+            context.signature = signature;
+            context.description = desc;
             console.log(
                 `  ${path.basename(videoKey)} — ${file}: ${index + 1} of ${total} — credit sequence (skipped). ${desc.slice(0, 80)}`,
             );
             return { kind: 'skipped' };
         }
         const embedding = await generateEmbedding(desc, config);
+        context.signature = signature;
+        context.description = desc;
         context.embedding = embedding;
         console.log(
             `  ${path.basename(videoKey)} — ${file}: ${index + 1} of ${total} — new scene at ${formatTime(offsetSeconds)}. ${desc.slice(0, 80)}`,
@@ -320,17 +356,30 @@ async function processFrame(
             `  ${path.basename(videoKey)} — ${file}: ${index + 1} of ${total} failed — skipping.`,
             error instanceof Error ? error.message : String(error),
         );
-        return { kind: 'error' };
+        return { kind: 'error', offsetSeconds };
     } finally {
         await cleanupFrame(inputPath, resizedPath);
     }
+}
+
+/**
+ * ffprobe usually sits next to ffmpeg in the same install. A bare 'ffmpeg' (resolved via PATH)
+ * must map to bare 'ffprobe' as well: path.join(dirname('ffmpeg'), 'ffprobe') yields './ffprobe',
+ * which is never found unless the current directory happens to contain it.
+ */
+function resolveFfprobePath(): string {
+    const dir = path.dirname(config.ffmpeg.path);
+    if (dir === '.' || dir === '') {
+        return 'ffprobe';
+    }
+    return path.join(dir, 'ffprobe');
 }
 
 /** Duration of a video file in seconds via ffprobe, or null when it cannot be determined. */
 export async function probeDurationSeconds(
     videoPath: string,
 ): Promise<number | null> {
-    const ffprobe = path.join(path.dirname(config.ffmpeg.path), 'ffprobe');
+    const ffprobe = resolveFfprobePath();
     const proc = spawn(ffprobe, [
         '-v',
         'error',
@@ -344,11 +393,11 @@ export async function probeDurationSeconds(
     proc.stdout.on('data', (chunk: Buffer) => {
         stdout += chunk.toString();
     });
-    proc.on('error', () => {
-        // ffprobe missing/unexecutable — handled by the close/error paths below
-    });
     const code = await new Promise<number | null>((res) => {
         proc.on('close', res);
+        // A spawn failure (missing/unexecutable binary) fires 'error' and may never fire
+        // 'close' — resolve with null instead of hanging forever.
+        proc.on('error', () => res(null));
     });
     if (code !== 0) {
         return null;
@@ -358,13 +407,29 @@ export async function probeDurationSeconds(
 }
 
 /**
+ * Whether a completion marker still describes the file on disk: same size and mtime (compared
+ * at whole-second resolution, since sub-second mtime varies across mounts). Any edit changes
+ * one of them, invalidating the marker and re-queueing the video for ingestion.
+ */
+export function validCompletionMarker(
+    marker: CompletionMarker,
+    fileStat: { size: number; mtimeMs: number },
+): boolean {
+    return (
+        marker.fileSize === fileStat.size &&
+        Math.floor(marker.fileMtimeMs) === Math.floor(fileStat.mtimeMs)
+    );
+}
+
+/**
  * Index one video: extract frames, describe, embed, batch-write.
  *
- * Resume-aware: rows already in the database mark how far ingestion got, and ffprobe says where
- * the movie ends. The video is only skipped when its last indexed scene is within
- * ingest.completionToleranceSeconds of the end (credits and other skipped frames legitimately
- * leave holes at the tail); otherwise it resumes from the first frame past the end of the last
- * stored segment. Callers wanting a forced full re-ingest pass force=true (see manage.ts reindex).
+ * Resume-aware: a completion marker in LanceDB records videos that finished cleanly, so nightly
+ * passes skip them without re-extracting (and re-sending credits frames to the vision model).
+ * Videos without a valid marker resume from the first frame past the end of the last stored
+ * segment — except frames recorded as failed in an earlier run (e.g. an LM Studio outage
+ * mid-movie), which are retried so no gap stays permanent. Callers wanting a forced full
+ * re-ingest pass force=true (see manage.ts reindex).
  */
 export async function processVideo(
     videoPath: string,
@@ -375,13 +440,46 @@ export async function processVideo(
     console.log(`\nProcessing: ${videoPath}`);
     const videoKey = normalizeVideoPath(videoPath);
 
+    let fileStat: { size: number; mtimeMs: number };
+    try {
+        const stat = await fs.stat(videoPath);
+        fileStat = { size: stat.size, mtimeMs: stat.mtimeMs };
+    } catch (error) {
+        console.error(
+            `  Cannot stat ${videoPath} — skipping:`,
+            error instanceof Error ? error.message : String(error),
+        );
+        return;
+    }
+
     let resumeAfterOffset = -1;
+    // Offsets of frames that failed in an earlier run (e.g. an LM Studio outage mid-movie). They
+    // sit inside the already-indexed range, so the resume filter would skip them forever and the
+    // hole would become permanent. Loaded here so both the "already complete" shortcuts and the
+    // resume filter can account for them.
+    const retryOffsets = new Set<number>();
     if (!force) {
+        const marker = await db.getCompletionMarker(videoKey);
+        if (marker && validCompletionMarker(marker, fileStat)) {
+            console.log(
+                `  Already fully indexed (completion marker from ${marker.markedAt}) — skipping.`,
+            );
+            return;
+        }
+        for (const offset of await db.getFailedFrameOffsets(videoKey)) {
+            retryOffsets.add(offset);
+        }
+        if (retryOffsets.size > 0) {
+            console.log(
+                `  Retrying ${retryOffsets.size} previously failed frame(s).`,
+            );
+        }
         const progress = await db.getVideoProgress(videoKey);
         if (progress) {
             const duration = await probeDurationSeconds(videoPath);
             if (
                 duration != null &&
+                retryOffsets.size === 0 &&
                 progress.maxOffset >=
                     duration - config.ingest.completionToleranceSeconds
             ) {
@@ -410,6 +508,12 @@ export async function processVideo(
     }
     const batch: PendingScene[] = [];
     let wroteThisMovie = false;
+    // Failures during the run gate the completion marker: a movie whose frames all failed (e.g.
+    // LM Studio down for the whole movie) or whose batch writes were dropped must stay "partial"
+    // so the next pass retries it instead of trusting a marker written over an empty/lossy run.
+    let errorFrames = 0;
+    let flushFailures = 0;
+    const failedFrameOffsets: number[] = [];
     const context: FrameContext = {
         signature: null,
         description: null,
@@ -427,15 +531,27 @@ export async function processVideo(
     };
     currentDb = db;
     currentBatch = batch;
+    currentFailures = { videoKey, offsets: new Set(retryOffsets) };
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
         if (
             resumeAfterOffset >= 0 &&
-            parseFrameNumber(file) * config.ffmpeg.captureInterval <
-                resumeAfterOffset
+            frameOffsetSeconds(file) < resumeAfterOffset &&
+            !retryOffsets.has(frameOffsetSeconds(file))
         ) {
             // Covered by a segment stored by an earlier run (segments span [start, end)):
-            // drop the freshly extracted copy and move on.
+            // drop the freshly extracted copy and move on. Frames recorded as failed in an
+            // earlier run are the exception — they are retried, not skipped.
+            // A skipped frame breaks continuity: close any open segment and forget the previous
+            // frame, so a retried frame's segment cannot be extended across the skipped range
+            // (overlapping stored segments) by a later frame that merely looks similar.
+            const closed = closeSegment();
+            if (closed) {
+                batch.push(closed);
+            }
+            context.signature = null;
+            context.description = null;
+            context.embedding = null;
             await cleanupFrame(
                 path.join(outputDir, file),
                 path.join(outputDir, file.replace('.jpg', '_resized.jpg')),
@@ -452,6 +568,12 @@ export async function processVideo(
             context,
             movieContext,
         );
+        currentFailures.offsets.delete(frameOffsetSeconds(file));
+        if (outcome.kind === 'error') {
+            errorFrames++;
+            failedFrameOffsets.push(outcome.offsetSeconds);
+            currentFailures.offsets.add(outcome.offsetSeconds);
+        }
         if (outcome.kind === 'newDescription') {
             const closed = closeSegment();
             if (closed) {
@@ -489,6 +611,9 @@ export async function processVideo(
         if (batch.length >= config.lancedb.batchSize) {
             if (await safeFlush(db, batch)) {
                 wroteThisMovie = true;
+            } else {
+                // safeFlush already logged the drop; count it so the marker is withheld.
+                flushFailures++;
             }
         }
     }
@@ -496,10 +621,53 @@ export async function processVideo(
     if (tail) {
         batch.push(tail);
     }
-    if (await safeFlush(db, batch)) {
+    const hadPending = batch.length > 0;
+    const wroteTail = await safeFlush(db, batch);
+    if (wroteTail) {
         wroteThisMovie = true;
+    } else if (hadPending) {
+        flushFailures++;
     }
     currentBatch = null;
+    currentFailures = null;
+    // Replace the failed-frame record with this run's failures: frames that failed earlier and
+    // succeeded now drop out, so a clean run leaves an empty record consistent with the marker
+    // written below.
+    try {
+        await db.recordFailedFrames(videoKey, failedFrameOffsets);
+    } catch (error) {
+        console.error(
+            `  Failed to record failed frames for ${path.basename(videoKey)} — gaps may need a manual reindex:`,
+            error instanceof Error ? error.message : String(error),
+        );
+    }
+    // Record completion only when the run was clean end to end: no failed frames, no dropped
+    // batch writes, and everything described reached the database (nothing pending, or the
+    // final flush succeeded). Credit/tail holes no longer block this — the old "last scene near
+    // the end" heuristic could never be true when the tail is all skipped credits — but a run
+    // that lost frames or scenes must not mark the movie done, or it would never be retried.
+    if (
+        errorFrames === 0 &&
+        flushFailures === 0 &&
+        (!hadPending || wroteTail)
+    ) {
+        try {
+            await db.markVideoComplete(
+                videoKey,
+                fileStat.size,
+                fileStat.mtimeMs,
+            );
+        } catch (error) {
+            console.error(
+                `  Failed to record completion for ${path.basename(videoKey)} — the video will be re-ingested next run:`,
+                error instanceof Error ? error.message : String(error),
+            );
+        }
+    } else {
+        console.warn(
+            `  Not marking ${path.basename(videoKey)} complete — ${errorFrames} failed frame(s), ${flushFailures} failed write(s); the next pass will retry it.`,
+        );
+    }
     // Compact after every movie, not just at end of run: a library-wide ingest can span weeks,
     // and leaving each movie's fragments uncompacted would slow mid-run searches and hold
     // superseded versions on disk for the default 7-day retention.

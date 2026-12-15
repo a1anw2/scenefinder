@@ -25,6 +25,7 @@ import {
     type RuntimeStatus,
     type StatusSnapshot,
 } from './status.js';
+import { normalizeVideoPath } from './pipeline/video-path.js';
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -295,9 +296,19 @@ async function handleStatusRequest(
     }
     try {
         const report = await computeStatusReport(db);
+        const rt = getRuntime?.() ?? null;
+        // runtime.currentVideo is an absolute file path (what ffmpeg gets); the page compares it
+        // against the stored `_movies/<year>/<name>` key — normalize so the row highlight matches.
         const snapshot: StatusSnapshot = {
             ...report,
-            runtime: getRuntime?.() ?? null,
+            runtime: rt
+                ? {
+                      ...rt,
+                      currentVideo: rt.currentVideo
+                          ? normalizeVideoPath(rt.currentVideo)
+                          : rt.currentVideo,
+                  }
+                : null,
         };
         if (asJson) {
             res.writeHead(200, { 'Content-Type': 'application/json' }).end(

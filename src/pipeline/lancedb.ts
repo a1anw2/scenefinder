@@ -5,9 +5,48 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { config } from '../config/index.js';
 
+const STATUS_TABLE = 'ingest_status';
+const FAILED_TABLE = 'failed_frames';
+
+export interface CompletionMarker {
+    videoPath: string;
+    fileSize: number;
+    fileMtimeMs: number;
+    markedAt: string;
+}
+
 export class LanceDBClient {
     private connection: lancedb.Connection | null = null;
     private table: lancedb.Table | null = null;
+    private statusTable: lancedb.Table | null = null;
+    private failedTable: lancedb.Table | null = null;
+
+    /**
+     * Open (or create, seeded with one typed row then emptied) a small metadata table. The seed
+     * exists so the schema is inferred from real data: an empty-schema createTable leaves a
+     * dataset that cannot be queried until rows are added.
+     */
+    private async ensureTable(
+        name: string,
+        seed: Record<string, string | number>,
+    ): Promise<lancedb.Table> {
+        if (!this.connection) {
+            throw new Error('LanceDB connection not initialized');
+        }
+        const names = await this.connection.tableNames();
+        if (!names.includes(name)) {
+            try {
+                const table = await this.connection.createTable(name, [seed]);
+                const key = Object.keys(seed)[0];
+                const value = String(seed[key]).replace(/'/g, "''");
+                await table.delete(`${key} = '${value}'`);
+                return table;
+            } catch {
+                // Another process may have created the table concurrently; fall back.
+            }
+        }
+        return this.connection.openTable(name);
+    }
 
     constructor() {
         if (!config.lancedb.path) {
@@ -51,6 +90,35 @@ export class LanceDBClient {
                 );
             }
         }
+
+        // Separate table recording videos whose ingestion finished cleanly, so a later pass can
+        // skip them without re-reading the whole table (and without re-sending credits frames to
+        // the vision model). Kept apart from the scenes table so per-movie scene writes never
+        // touch the marker.
+        this.statusTable = await this.ensureTable(STATUS_TABLE, {
+            video_path: '__seed__',
+            file_size: 0,
+            file_mtime_ms: 0,
+            marked_at: '',
+        });
+        // Table of frame offsets that failed during ingestion (e.g. an LM Studio outage), so a
+        // later pass retries exactly those frames instead of resuming past them and leaving a
+        // permanent hole in the movie.
+        this.failedTable = await this.ensureTable(FAILED_TABLE, {
+            video_path: '__seed__',
+            offset_seconds: 0,
+        });
+    }
+
+    /**
+     * Reopen the status table so marker rows written by another process (e.g. the indexer while
+     * the server is answering searches) become visible.
+     */
+    async refreshStatusTable(): Promise<void> {
+        if (!this.connection) {
+            throw new Error('LanceDB connection not initialized');
+        }
+        this.statusTable = await this.connection.openTable(STATUS_TABLE);
     }
 
     /**
@@ -105,39 +173,64 @@ export class LanceDBClient {
      * video whose segment starts within `windowSeconds` of a kept (better-ranked) hit. Segments
      * never overlap, so comparing starts is enough. With windowSeconds <= 0 this is a plain
      * search. An optional `videoPath` restricts the search to one movie via a LanceDB prefilter.
+     *
+     * Paging note: the query always starts at raw row 0 and dedup runs over the whole window,
+     * then `offset`/`limit` select from the *deduped* list. Passing offset straight to the raw
+     * query would double-apply it (skipping rows), and counting raw rows for `nextOffset` would
+     * repeat hits already merged into earlier pages.
      */
     async searchScenesDeduped(embedding: number[], limit = 5, offset = 0, windowSeconds: number = config.search.dedupWindowSeconds, videoPath?: string): Promise<{ results: Array<Record<string, unknown>>; hasMore: boolean; collapsedCount: number }> {
         if (!this.table) {
             throw new Error('LanceDB table not initialized');
         }
         if (windowSeconds <= 0) {
-            const rows = await this.searchScenesFiltered(embedding, limit + 1, offset, videoPath);
+            const rows = await this.searchScenesFiltered(embedding, offset + limit + 1, 0, videoPath);
             return {
-                results: rows.slice(0, limit),
-                hasMore: rows.length > limit,
+                results: rows.slice(offset, offset + limit),
+                hasMore: rows.length > offset + limit,
                 collapsedCount: 0,
             };
         }
-        // Over-fetch so that collapsing near-duplicates still leaves `limit` distinct scenes
-        // when the raw pool is clustered. Capped so a huge limit can't blow up the query.
-        const overfetch = Math.min(Math.max(limit * 8, limit + 50), 2000);
-        const rows = await this.searchScenesFiltered(embedding, offset + overfetch, offset, videoPath);
-        const candidates = rows.slice(offset);
+        // Over-fetch so that collapsing near-duplicates still leaves enough distinct scenes to
+        // cover the requested page. The window reaches past offset + limit by the dedup factor;
+        // capped so a huge limit can't blow up the query.
+        const window = Math.min(Math.max((offset + limit) * 8, offset + limit + 50), 2000);
+        const rows = await this.searchScenesFiltered(embedding, window, 0, videoPath);
         const kept: Array<Record<string, unknown>> = [];
-        for (const row of candidates) {
+        // How many dropped rows collapsed into each kept hit. collapsedCount then reports only
+        // the duplicates that hid hits from the page actually returned, instead of every
+        // duplicate anywhere in the (up to 8x) over-fetch window.
+        const collapsedInto = new Map<number, number>();
+        for (const row of rows) {
             const video = row.video_path as string;
             const offsetSeconds = row.offset_seconds as number;
-            const tooClose = kept.some((k) => k.video_path === video &&
-                Math.abs((k.offset_seconds as number) - offsetSeconds) < windowSeconds);
-            if (!tooClose) {
+            let target = -1;
+            for (let j = 0; j < kept.length; j++) {
+                const k = kept[j];
+                if (k.video_path === video &&
+                    Math.abs((k.offset_seconds as number) - offsetSeconds) < windowSeconds) {
+                    target = j;
+                    break;
+                }
+            }
+            if (target === -1) {
                 kept.push(row);
+            } else {
+                collapsedInto.set(target, (collapsedInto.get(target) ?? 0) + 1);
             }
         }
-        const results = kept.slice(0, limit);
+        const results = kept.slice(offset, offset + limit);
+        let collapsedCount = 0;
+        for (let j = offset; j < offset + limit && j < kept.length; j++) {
+            collapsedCount += collapsedInto.get(j) ?? 0;
+        }
         return {
             results,
-            hasMore: kept.length > limit || rows.length === overfetch,
-            collapsedCount: Math.max(kept.length - results.length, 0),
+            // If the window was truncated at its cap the raw pool may continue past it, so more
+            // may exist even when this page looks full. The results.length guard stops an empty
+            // page from claiming more data forever (infinite paging loop in clients).
+            hasMore: kept.length > offset + limit || (rows.length === window && results.length > 0),
+            collapsedCount,
         };
     }
 
@@ -181,14 +274,120 @@ export class LanceDBClient {
             .sort((a, b) => a.videoPath.localeCompare(b.videoPath));
     }
 
-    /** Delete every row belonging to a video key. Returns the number of rows deleted. */
+    /** Delete every row belonging to a video key (and any completion marker / failed-frame record). Returns the number of scene rows deleted. */
     async deleteVideo(videoPath: string): Promise<number> {
         if (!this.table) {
             throw new Error('LanceDB table not initialized');
         }
         const escapedPath = videoPath.replace(/'/g, "''");
         const result = await this.table.delete(`video_path = '${escapedPath}'`);
+        await this.clearCompletionMarker(videoPath);
+        await this.clearFailedFrames(videoPath);
         return result.numDeletedRows;
+    }
+
+    /**
+     * Record that ingestion of `videoPath` finished cleanly, along with the file's size and
+     * mtime so a later edit can invalidate the marker. Replaces the old "is the last scene
+     * close to the end?" heuristic, which could never be true for videos whose credits/tail
+     * frames are all skipped.
+     */
+    async markVideoComplete(videoPath: string, fileSize: number, fileMtimeMs: number): Promise<void> {
+        if (!this.statusTable) {
+            throw new Error('LanceDB status table not initialized');
+        }
+        await this.statusTable.mergeInsert(['video_path'])
+            .whenMatchedUpdateAll()
+            .whenNotMatchedInsertAll()
+            .execute([{
+                video_path: videoPath,
+                file_size: fileSize,
+                file_mtime_ms: fileMtimeMs,
+                marked_at: new Date().toISOString(),
+            }]);
+    }
+
+    /** The completion marker for `videoPath`, or null if never marked complete. */
+    async getCompletionMarker(videoPath: string): Promise<CompletionMarker | null> {
+        if (!this.statusTable) {
+            throw new Error('LanceDB status table not initialized');
+        }
+        const escapedPath = videoPath.replace(/'/g, "''");
+        const rows = await this.statusTable.query().where(`video_path = '${escapedPath}'`).limit(1).toArray();
+        if (rows.length === 0) {
+            return null;
+        }
+        const row = rows[0];
+        return {
+            videoPath: row.video_path as string,
+            fileSize: Number(row.file_size),
+            fileMtimeMs: Number(row.file_mtime_ms),
+            markedAt: row.marked_at as string,
+        };
+    }
+
+    /** Drop the completion marker for `videoPath` (e.g. when its rows are deleted). */
+    async clearCompletionMarker(videoPath: string): Promise<void> {
+        if (!this.statusTable) {
+            throw new Error('LanceDB status table not initialized');
+        }
+        const escapedPath = videoPath.replace(/'/g, "''");
+        try {
+            await this.statusTable.delete(`video_path = '${escapedPath}'`);
+        }
+        catch {
+            // Deleting a non-existent predicate value can error on some versions; a missing
+            // marker is the desired end state either way.
+        }
+    }
+
+    /**
+     * Replace the recorded failed-frame offsets for `videoPath` with `offsets` (seconds into the
+     * movie). Called at the end of every ingestion run with the frames that failed in it, so a
+     * clean run clears stale records and a partial run leaves exactly the frames to retry.
+     */
+    async recordFailedFrames(videoPath: string, offsets: number[]): Promise<void> {
+        if (!this.failedTable) {
+            throw new Error('LanceDB failed-frames table not initialized');
+        }
+        const escapedPath = videoPath.replace(/'/g, "''");
+        await this.failedTable.delete(`video_path = '${escapedPath}'`);
+        if (offsets.length > 0) {
+            await this.failedTable.add(
+                offsets.map((offsetSeconds) => ({
+                    video_path: videoPath,
+                    offset_seconds: offsetSeconds,
+                })),
+            );
+        }
+    }
+
+    /** Offsets (seconds into the movie) of frames that failed in the video's last run. */
+    async getFailedFrameOffsets(videoPath: string): Promise<number[]> {
+        if (!this.failedTable) {
+            throw new Error('LanceDB failed-frames table not initialized');
+        }
+        const escapedPath = videoPath.replace(/'/g, "''");
+        const rows = await this.failedTable
+            .query()
+            .where(`video_path = '${escapedPath}'`)
+            .select(['offset_seconds'])
+            .toArray();
+        return rows.map((row) => Number(row.offset_seconds));
+    }
+
+    /** Drop the failed-frame record for `videoPath`. */
+    async clearFailedFrames(videoPath: string): Promise<void> {
+        if (!this.failedTable) {
+            throw new Error('LanceDB failed-frames table not initialized');
+        }
+        const escapedPath = videoPath.replace(/'/g, "''");
+        try {
+            await this.failedTable.delete(`video_path = '${escapedPath}'`);
+        }
+        catch {
+            // Best effort: a missing record is the desired end state either way.
+        }
     }
 
     /** Look up a single scene row by its LanceDB id (e.g. "scene_<uuid>"), or null if not found. */
@@ -205,12 +404,13 @@ export class LanceDBClient {
         if (!this.table) {
             throw new Error('LanceDB table not initialized');
         }
-        // deleteUnverified is safe only because this client is the sole writer (embedded, single-process).
-        // Ingest calls this after every movie so the table stays compact through multi-week library
-        // runs; without it, compacted-away fragments and old versions stay on disk for 7 days
-        // regardless of cleanupOlderThan. Avoid running `npm run search`/`npm run compact` while this
-        // is in flight — with per-movie optimize, that window now recurs once per movie.
-        return this.table.optimize({ cleanupOlderThan: new Date(), deleteUnverified: true });
+        // No deleteUnverified: it is only safe when no other process is reading the dataset, and
+        // the shared-connection search server (daemon) may be mid-query. cleanupOlderThan is kept
+        // ~10 minutes in the past so versions younger than that — including the one an in-flight
+        // search may be reading — retain their files; the next movie's compaction reclaims them.
+        return this.table.optimize({
+            cleanupOlderThan: new Date(Date.now() - 10 * 60_000),
+        });
     }
 
     async videoIndexed(videoPath: string): Promise<boolean> {

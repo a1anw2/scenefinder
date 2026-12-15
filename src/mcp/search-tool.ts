@@ -121,7 +121,7 @@ export function registerSearchTool(server: McpServer, db: LanceDBClient) {
             }
 
             const embedding = await generateEmbedding(query, config);
-            const { results: rows } = await db.searchScenesDeduped(embedding, limit, offset, undefined, videoPath);
+            const { results: rows, hasMore } = await db.searchScenesDeduped(embedding, limit, offset, undefined, videoPath);
             const results = rows.map((row) => {
                 const id = row.id as string;
                 const startSeconds = row.start_seconds as number;
@@ -144,7 +144,7 @@ export function registerSearchTool(server: McpServer, db: LanceDBClient) {
                 content: [
                     {
                         type: 'text',
-                        text: JSON.stringify({ results, nextOffset: results.length === limit ? offset + limit : null }),
+                        text: JSON.stringify({ results, nextOffset: hasMore ? offset + limit : null }),
                     },
                 ],
             };

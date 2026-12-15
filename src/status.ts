@@ -3,10 +3,15 @@
  * the daemon) live indexing state into one report. Disk/index data is cached briefly so that
  * page refreshes don't hammer ffprobe and the filesystem.
  */
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config/index.js';
 import { LanceDBClient } from './pipeline/lancedb.js';
-import { findVideoFiles, probeDurationSeconds } from './pipeline/ingest.js';
+import {
+    findVideoFiles,
+    probeDurationSeconds,
+    validCompletionMarker,
+} from './pipeline/ingest.js';
 import { normalizeVideoPath } from './pipeline/video-path.js';
 
 export interface RuntimeStatus {
@@ -115,6 +120,7 @@ async function computeStatusReportUncached(
     // The table handle is a per-process snapshot: pick up rows written by other processes
     // (a separate daemon, `npm run manage`) before comparing library against index.
     await db.refreshTable();
+    await db.refreshStatusTable();
     const libraryPath = resolveLibraryPath();
     const tolerance = config.ingest.completionToleranceSeconds;
 
@@ -145,12 +151,28 @@ async function computeStatusReportUncached(
             });
             continue;
         }
-        // Only movies with rows need a duration probe to decide indexed vs partial.
-        const duration = await probeDurationSeconds(file);
-        const complete =
-            duration != null && indexedThrough != null
+        // A valid completion marker is authoritative: unlike the duration heuristic it is not
+        // fooled by credits/tail holes, and it saves an ffprobe per finished movie per refresh.
+        const marker = await db.getCompletionMarker(key);
+        let complete = false;
+        if (marker) {
+            try {
+                const stat = await fs.stat(file);
+                complete = validCompletionMarker(marker, {
+                    size: stat.size,
+                    mtimeMs: stat.mtimeMs,
+                });
+            } catch {
+                complete = false;
+            }
+        }
+        // Movies without a valid marker need a duration probe to decide indexed vs partial.
+        const duration = complete ? null : await probeDurationSeconds(file);
+        complete =
+            complete ||
+            (duration != null && indexedThrough != null
                 ? indexedThrough >= duration - tolerance
-                : false;
+                : false);
         videos.push({
             videoPath: key,
             filePath: file,

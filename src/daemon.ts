@@ -48,6 +48,9 @@ function msUntilNextRun(timeMinutes: number, from: Date = new Date()): number {
     return next.getTime() - from.getTime();
 }
 
+/** True once acquireLock has written this process's pid into the lock file. */
+let lockOwned = false;
+
 async function acquireLock(lockFile: string): Promise<void> {
     if (!lockFile) {
         return;
@@ -63,8 +66,15 @@ async function acquireLock(lockFile: string): Promise<void> {
                 );
                 process.exit(1);
             } catch (error) {
-                if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
-                    throw error;
+                const code = (error as NodeJS.ErrnoException).code;
+                if (code !== 'ESRCH') {
+                    // EPERM etc. means the pid exists but we could not signal it (e.g. owned by
+                    // another user). Do not delete the lock and do not start: that would allow a
+                    // second daemon while the first is still alive.
+                    console.error(
+                        `Lock file names live pid ${existing} (${lockPath}) but it cannot be verified (${code}). Exiting without touching the lock.`,
+                    );
+                    process.exit(1);
                 }
                 console.warn(
                     `Removing stale lock file (pid ${existing} is gone).`,
@@ -77,12 +87,16 @@ async function acquireLock(lockFile: string): Promise<void> {
         }
     }
     await fs.writeFile(resolve(lockPath), String(process.pid), 'utf-8');
+    lockOwned = true;
 }
 
 async function releaseLock(): Promise<void> {
-    if (!config.scheduler.lockFile) {
+    // Only unlink a lock this process actually acquired; otherwise a failed startup could delete
+    // the lock of the daemon that is legitimately running.
+    if (!lockOwned || !config.scheduler.lockFile) {
         return;
     }
+    lockOwned = false;
     try {
         await fs.unlink(resolve(config.scheduler.lockFile));
     } catch {
