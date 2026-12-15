@@ -18,14 +18,27 @@ import { ImageProcessor } from './pipeline/image-processor.js';
 import { lmStudioClient } from './pipeline/lm-studio.js';
 import {
     findVideoFiles,
-    processVideo,
+    runIngestPipeline,
     flushPending,
     getIngestActivity,
-    getIngestProgress,
+    getPipelineStatus,
     hasWrittenScenes,
 } from './pipeline/ingest.js';
 import { startServer, type ServerHandle } from './server.js';
 import { resolveLibraryPath, type RuntimeStatus } from './status.js';
+
+/** The pipeline's two sides as runtime status fields. */
+function pipelineRuntime(): Pick<
+    RuntimeStatus,
+    'movie' | 'extractQueue' | 'extractAhead'
+> {
+    const pipeline = getPipelineStatus();
+    return {
+        movie: pipeline.describing,
+        extractQueue: pipeline.queue,
+        extractAhead: pipeline.extractAhead,
+    };
+}
 
 /** Parse "HH:MM" (local time) into minutes since midnight; null when malformed. */
 function parseTime(hhmm: string): number | null {
@@ -120,7 +133,7 @@ async function main() {
         getRuntime: () => ({
             ...runtime,
             passStats: runtime.passStats ? { ...runtime.passStats } : undefined,
-            movie: getIngestProgress(),
+            ...pipelineRuntime(),
             activity: getIngestActivity(),
         }),
     });
@@ -185,18 +198,16 @@ async function main() {
             console.log(`[${reason}] Found ${videos.length} video file(s).`);
             runtime.currentCount = videos.length;
             let processed = 0;
-            for (const [i, videoPath] of videos.entries()) {
-                if (shuttingDown) {
-                    break;
-                }
-                runtime.currentIndex = i + 1;
-                runtime.currentVideo = videoPath;
-                try {
-                    const outcome = await processVideo(
-                        videoPath,
-                        db,
-                        processor,
-                    );
+            // Two queues side by side: ffmpeg extracts ahead while the vision model describes.
+            // currentIndex/currentVideo follow the model; the status page shows both sides.
+            await runIngestPipeline(videos, db, processor, {
+                shouldStop: () => shuttingDown,
+                onDescribeStart: (index, videoPath) => {
+                    runtime.currentIndex = index + 1;
+                    runtime.currentVideo = videoPath;
+                },
+                onMovieDone: (_index, _videoPath, outcome) => {
+                    processed++;
                     if (outcome === 'already-indexed') {
                         stats.alreadyIndexed++;
                     } else if (outcome === 'indexed') {
@@ -206,21 +217,8 @@ async function main() {
                     } else {
                         stats.failed++;
                     }
-                } catch (error) {
-                    if (shuttingDown) {
-                        console.log(
-                            `[${reason}] ${path.basename(videoPath)} interrupted by shutdown — it resumes on the next start.`,
-                        );
-                        break;
-                    }
-                    stats.failed++;
-                    console.error(
-                        `[${reason}] Failed to process ${path.basename(videoPath)}:`,
-                        error instanceof Error ? error.message : String(error),
-                    );
-                }
-                processed++;
-            }
+                },
+            });
             if (shuttingDown) {
                 // The signal handler flushes pending scenes and exits.
                 return;

@@ -11,6 +11,7 @@ import {
     findVideoFiles,
     probeDurationSeconds,
     validCompletionMarker,
+    type ExtractionStatus,
     type IngestActivity,
     type MovieProgress,
 } from './pipeline/ingest.js';
@@ -40,8 +41,12 @@ export interface RuntimeStatus {
         incomplete: number;
         failed: number;
     };
-    /** Live progress of the movie being indexed, null between movies. */
+    /** The movie the vision model is describing, null when it is idle. */
     movie?: MovieProgress | null;
+    /** Movies queued for the model, in order; the first is the one being described. */
+    extractQueue?: ExtractionStatus[];
+    /** How many movies ffmpeg may extract ahead of the model (ingest.extractAhead). */
+    extractAhead?: number;
     /** Recent scenes, finished movies and errors, newest first. */
     activity?: IngestActivity;
 }

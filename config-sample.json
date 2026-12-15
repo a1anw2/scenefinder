@@ -43,7 +43,8 @@
   },
   "ingest": {
     "duplicateThreshold": 10,
-    "completionToleranceSeconds": 300
+    "completionToleranceSeconds": 300,
+    "extractAhead": 2
   },
   "scheduler": {
     "enabled": true,

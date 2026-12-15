@@ -3,7 +3,7 @@ import { config } from './config/index.js';
 import { ImageProcessor } from './pipeline/image-processor.js';
 import { lmStudioClient } from './pipeline/lm-studio.js';
 import { LanceDBClient } from './pipeline/lancedb.js';
-import { findVideoFiles, processVideo, flushPending, hasWrittenScenes } from './pipeline/ingest.js';
+import { findVideoFiles, runIngestPipeline, flushPending, hasWrittenScenes } from './pipeline/ingest.js';
 
 function printUsage() {
     console.log(`Usage: scenefinder <path>
@@ -54,9 +54,8 @@ async function run() {
     const processor = new ImageProcessor();
     const db = new LanceDBClient();
     await db.init();
-    for (const videoPath of videos) {
-        await processVideo(videoPath, db, processor);
-    }
+    // ffmpeg extracts ahead while the vision model describes (see ingest.extractAhead).
+    await runIngestPipeline(videos, db, processor);
     if (hasWrittenScenes()) {
         try {
             await db.optimize();

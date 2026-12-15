@@ -37,6 +37,11 @@ export interface AppConfig {
         // leave legitimate holes at the tail. Anything earlier means "interrupted — resume from the
         // last indexed offset".
         completionToleranceSeconds: number;
+        // How many movies ffmpeg may extract ahead of the one the vision model is describing.
+        // Keeps the model busy across movie boundaries; each extracted movie takes roughly 50 MB
+        // of frames in ffmpeg.outputDir. 0 still overlaps extraction and description within a
+        // movie, but waits for the model before starting the next movie.
+        extractAhead: number;
     };
     media: {
         // Mount root that "_movies/<year>/<name>" keys (see pipeline/video-path.ts) are resolved
@@ -107,6 +112,7 @@ const defaults: AppConfig = {
     ingest: {
         duplicateThreshold: 10,
         completionToleranceSeconds: 300,
+        extractAhead: 2,
     },
     media: {
         root: '',

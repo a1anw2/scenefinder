@@ -106,6 +106,7 @@ cp config-sample.json config.json
 | `search.dedupWindowSeconds` | Two hits from the same video whose segments start closer together than this collapse to the better-ranked one (default 40, ~2x captureInterval; set to 0 to disable) |
 | `ingest.duplicateThreshold` | Mean pixel difference (0-255, 16x16 grayscale signature) below which a frame extends the open scene segment instead of starting a new one — no vision call, no extra embedding (default 10; higher = faster ingest, 0 disables) |
 | `ingest.completionToleranceSeconds` | How close the last indexed scene must be to the movie's end for it to count as fully indexed (default 300; smaller = less slack for skipped end credits, larger = resumes sooner) |
+| `ingest.extractAhead` | How many movies ffmpeg may extract ahead of the one being described (default 2). Frames are described while ffmpeg is still extracting them, and the next movies are extracted in the background so the vision model never waits between movies. Each extracted movie uses roughly 50 MB in `ffmpeg.outputDir` |
 | `server.host` / `server.port` | Bind address/port for the MCP + image server (default `0.0.0.0:19720`) |
 | `server.publicUrl` | Base URL clients can actually reach (e.g. `http://kismet.tailf84130.ts.net:19720`) — embedded in `image_url`s returned by the `search_scene` tool |
 | `server.authToken` | Shared secret for `/mcp` and `/image`. Leave empty to run without auth |
@@ -152,6 +153,13 @@ The pipeline:
    and `offset_seconds` (the segment start, i.e. the frame the description came from) is what
    seeking and thumbnails use. Videos are stored under a mount-independent `_movies/<year>/<name>`
    key, so the index keeps working when your media library's mount point changes (see `media.root`).
+
+**Two queues:** extraction and description run side by side. The ffmpeg queue walks the library in
+order, skips movies that are already indexed, and extracts the rest into a folder per movie under
+`ffmpeg.outputDir`, staying up to `ingest.extractAhead` movies ahead. The vision-model queue
+describes each movie's frames in order as soon as ffmpeg has written them, so the model starts on
+a movie seconds after its extraction begins and moves straight on to the next movie when one
+finishes. Frame folders left behind by a crashed run are removed on the next start.
 
 **Resume:** indexing is restart-safe. When a video's ingestion finishes cleanly, a completion marker is written to LanceDB (keyed on the file's size and mtime); later passes skip marked videos without re-extracting frames or re-sending credits to the model, and any edit to the file invalidates the marker. Videos without a valid marker resume from the first frame past the end of the last stored segment, and ffmpeg seeks straight to that point instead of decoding the movie from the start — as a fallback, one is also treated as done when its last segment is within `ingest.completionToleranceSeconds` (default 300 s) of its ffprobe-reported duration. Frames that failed during a run (e.g. an LM Studio outage partway through a movie) are recorded in LanceDB with their offset in the movie and retried on the next pass even though they fall inside the already-indexed range; while any retry is pending, the completion shortcuts above are disabled until the movie goes through cleanly. Use `manage reindex` to force a full re-ingest from scratch.
 

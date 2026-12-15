@@ -215,11 +215,16 @@ function renderStatusPage(snap: StatusSnapshot): string {
   .badge.not-started { background: #1c2b3a; color: #6fa8dc; }
   .badge.missing { background: #3a1c1c; color: #e06c6c; }
   .badge.incomplete, .badge.error, .badge.no-frames { background: #3a1c1c; color: #e06c6c; }
-  .movie { margin-top: 10px; padding-top: 10px; border-top: 1px solid #2c313a; }
-  .movie .title { font-weight: 600; }
   .muted { color: #8b929e; }
   .bar { height: 8px; background: #2c313a; border-radius: 4px; overflow: hidden; margin: 6px 0; }
-  .bar > div { height: 100%; background: #e0b64f; }
+  .bar { position: relative; }
+  .bar > div { position: absolute; left: 0; top: 0; height: 100%; background: #e0b64f; }
+  .bar > div.ready { background: #5b4a22; }
+  .sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; margin-top: 10px; padding-top: 10px; border-top: 1px solid #2c313a; }
+  .side h3 { font-size: 12px; text-transform: uppercase; color: #8b929e; margin: 0 0 4px; }
+  .side .title { font-weight: 600; }
+  ul.queue { list-style: none; margin: 6px 0 0; padding: 0; }
+  ul.queue li { padding: 4px 0; font-size: 13px; }
   .stats { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; }
   .activity { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin-bottom: 16px; }
   .panel { background: #1e222a; border: 1px solid #2c313a; border-radius: 8px; padding: 10px 14px; }
@@ -254,41 +259,45 @@ const pct = (a, b) => (b > 0 ? Math.min(100, Math.round((a / b) * 100)) : 0);
 const bar = (p) => '<div class="bar"><div style="width:' + p + '%"></div></div>';
 const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
 const since = (iso, now) => (iso ? Math.max(0, (now - new Date(iso).getTime()) / 1000) : 0);
-const STAGES = { checking: 'Checking what is already indexed', extracting: 'Extracting frames', describing: 'Describing frames', saving: 'Saving scenes' };
+const STAGES = { 'waiting-for-frames': 'Waiting for ffmpeg', describing: 'Describing frames', saving: 'Saving scenes' };
+const bar2 = (done, ready) => '<div class="bar"><div class="ready" style="width:' + ready + '%"></div><div style="width:' + done + '%"></div></div>';
 function renderMovie(m, now) {
-  if (!m) return '<div class="movie muted">Between movies…</div>';
-  let html = '<div class="movie"><div class="title">' + esc(m.videoPath) + '</div>' +
-    '<div class="muted">' + esc(STAGES[m.stage] || m.stage) + ' · movie started ' + clock(m.startedAt) +
+  if (!m) return '<div class="side"><h3>Vision model</h3><div class="muted">Idle — waiting for ffmpeg to queue a movie.</div></div>';
+  const mins = since(m.startedAt, now) / 60;
+  const rate = mins > 0.25 && m.framesDone > 0 ? m.framesDone / mins : null;
+  const left = rate ? Math.max(0, m.framesTotal - m.framesDone) / rate * 60 : null;
+  const approx = m.framesTotalExact ? '' : '~';
+  return '<div class="side"><h3>Vision model</h3><div class="title">' + esc(m.videoPath) + '</div>' +
+    '<div class="muted">' + esc(STAGES[m.stage] || m.stage) + ' · started ' + clock(m.startedAt) +
     ' (' + fmt(since(m.startedAt, now)) + ' ago)' +
     (m.durationSeconds ? ' · length ' + fmt(m.durationSeconds) : '') +
-    (m.resumeFromSeconds != null ? ' · resumed from ' + fmt(m.resumeFromSeconds) : '') + '</div>';
-  if (m.stage === 'extracting') {
-    const done = m.extractedThroughSeconds;
-    const from = m.resumeFromSeconds || 0;
-    if (done != null && m.durationSeconds) {
-      const frac = (done - from) / Math.max(1, m.durationSeconds - from);
-      const elapsed = since(m.stageStartedAt, now);
-      const left = frac > 0.02 ? elapsed / frac - elapsed : null;
-      html += bar(pct(done, m.durationSeconds)) +
-        '<div class="stats"><span>ffmpeg at ' + fmt(done) + ' of ' + fmt(m.durationSeconds) + '</span>' +
-        (left != null ? '<span>about ' + fmt(left) + ' left</span>' : '') + '</div>';
-    } else {
-      html += '<div class="stats"><span>ffmpeg running for ' + fmt(since(m.stageStartedAt, now)) + '</span></div>';
-    }
-  } else if (m.stage === 'describing' || m.stage === 'saving') {
-    const mins = since(m.stageStartedAt, now) / 60;
-    const rate = mins > 0.25 && m.framesDone > 0 ? m.framesDone / mins : null;
-    const left = rate ? (m.framesTotal - m.framesDone) / rate * 60 : null;
-    html += bar(pct(m.framesDone, m.framesTotal)) +
-      '<div class="stats"><span><b>' + m.framesDone + '</b> of ' + m.framesTotal + ' frames</span>' +
-      '<span>' + m.scenes + ' new scenes</span><span>' + m.nearDuplicates + ' near-duplicates</span>' +
-      '<span>' + m.credits + ' credits skipped</span>' +
-      '<span' + (m.failed ? ' class="err"' : '') + '>' + m.failed + ' failed</span>' +
-      (rate ? '<span>' + rate.toFixed(1) + ' frames/min</span>' : '') +
-      (left != null ? '<span>about ' + fmt(left) + ' left (done ~' + clock(new Date(now + left * 1000).toISOString()) + ')</span>' : '') +
-      '</div>';
-  }
-  return html + '</div>';
+    (m.resumeFromSeconds != null ? ' · resumed from ' + fmt(m.resumeFromSeconds) : '') + '</div>' +
+    bar2(pct(m.framesDone, m.framesTotal), pct(m.framesExtracted, m.framesTotal)) +
+    '<div class="stats"><span><b>' + m.framesDone + '</b> of ' + approx + m.framesTotal + ' frames described</span>' +
+    '<span>' + m.framesExtracted + ' extracted</span>' +
+    '<span>' + m.scenes + ' new scenes</span><span>' + m.nearDuplicates + ' near-duplicates</span>' +
+    '<span>' + m.credits + ' credits skipped</span>' +
+    '<span' + (m.failed ? ' class="err"' : '') + '>' + m.failed + ' failed</span>' +
+    (rate ? '<span>' + rate.toFixed(1) + ' frames/min</span>' : '') +
+    (left != null ? '<span>about ' + fmt(left) + ' left (done ~' + clock(new Date(now + left * 1000).toISOString()) + ')</span>' : '') +
+    '</div></div>';
+}
+function renderQueue(rt, now) {
+  const q = rt.extractQueue || [];
+  const items = q.map((e, i) => {
+    const pos = e.durationSeconds && e.throughSeconds != null ? pct(e.throughSeconds, e.durationSeconds) : 0;
+    const state = e.state === 'extracting'
+      ? 'extracting — ' + fmt(e.throughSeconds) + (e.durationSeconds ? ' of ' + fmt(e.durationSeconds) + ' (' + pos + '%)' : '') + ', ' + e.frames + ' frames'
+      : e.state === 'extracted'
+        ? 'extracted — ' + e.frames + ' frames ready'
+        : '<span class="err">failed: ' + esc(e.error || '') + '</span>';
+    return '<li><span class="muted">' + (i === 0 ? 'with model' : 'queued #' + i) + '</span> · ' + esc(e.videoPath.split('/').slice(-2).join('/')) +
+      '<br><span class="muted">' + state + '</span>' + (e.state === 'extracting' ? bar(pos) : '') + '</li>';
+  }).join('');
+  const extracting = q.some((e) => e.state === 'extracting');
+  const full = q.length > (rt.extractAhead ?? 0);
+  const status = extracting ? 'Running' : full ? 'Paused — ' + (rt.extractAhead ?? 0) + ' movie(s) ready ahead of the model' : 'Finding the next movie to extract…';
+  return '<div class="side"><h3>ffmpeg queue</h3><div class="muted">' + status + '</div><ul class="queue">' + items + '</ul></div>';
 }
 function renderActivity(a) {
   if (!a) return '';
@@ -322,7 +331,7 @@ function render(snap) {
     : rt.passRunning
       ? '<span class="dot run"></span><b>Indexing pass running (' + esc(rt.reason || '') + ')</b>' +
         (rt.currentIndex ? ' — movie ' + rt.currentIndex + ' of ' + (rt.currentCount ?? '?') : '') +
-        passLine + renderMovie(rt.movie, now)
+        passLine + '<div class="sides">' + renderMovie(rt.movie, now) + renderQueue(rt, now) + '</div>'
       : '<span class="dot idle"></span>No pass running.' +
         (rt.nextPassAt ? ' Next nightly pass: ' + new Date(rt.nextPassAt).toLocaleString() : ' Scheduling disabled.') +
         (rt.lastPassFinishedAt ? '<br><span class="muted">Last pass: ' + esc(rt.lastPassSummary || '') + ' (' + new Date(rt.lastPassFinishedAt).toLocaleString() + ')</span>' : '') +
