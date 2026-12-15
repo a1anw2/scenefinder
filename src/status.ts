@@ -197,15 +197,15 @@ async function computeStatusReportUncached(
         }
     }
 
-    const order: Record<VideoState, number> = {
-        missing: 0,
-        partial: 1,
-        'not-started': 2,
-        indexed: 3,
+    // Same order the indexer walks the library (see findVideoFiles): newest year first, then by
+    // name within a year; keys outside a `<year>` folder come last.
+    const yearOf = (key: string): number => {
+        const match = key.match(/^_movies\/(\d{4})\//);
+        return match ? Number(match[1]) : -1;
     };
     videos.sort(
         (a, b) =>
-            order[a.state] - order[b.state] ||
+            yearOf(b.videoPath) - yearOf(a.videoPath) ||
             a.videoPath.localeCompare(b.videoPath),
     );
 
