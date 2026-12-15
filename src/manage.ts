@@ -6,6 +6,7 @@
  *   npm run manage check              # verify each indexed video's file still exists
  *   npm run manage remove <video>     # delete a video's rows
  *   npm run manage reindex <video>    # delete rows, then re-ingest the resolved file
+ *   npm run manage recheck-credits [video]  # queue frames skipped as credits for the daemon to retry
  *
  * <video> is matched as a case-insensitive substring of the stored _movies/<year>/<name> key;
  * ambiguous matches list the candidates and abort without changing anything.
@@ -18,8 +19,9 @@ import { lmStudioClient } from './pipeline/lm-studio.js';
 import { resolveVideoPath } from './pipeline/video-path.js';
 import { processVideo, flushPending, hasWrittenScenes } from './pipeline/ingest.js';
 import { formatTime } from './utils/index.js';
+import { uncoveredOffsets } from './pipeline/gaps.js';
 
-const COMMANDS = ['list', 'check', 'remove', 'reindex'];
+const COMMANDS = ['list', 'check', 'remove', 'reindex', 'recheck-credits'];
 
 function printUsage() {
     console.log(`Usage: scenefinder manage <command> [video]
@@ -29,6 +31,10 @@ Commands:
   check                Verify each indexed video's file exists under media.root
   remove <video>       Delete all rows for a video (file gone/renamed on the library)
   reindex <video>      Remove a video's rows, then re-ingest the resolved file
+  recheck-credits [video]
+                       Queue every frame no stored scene covers (frames skipped as credits)
+                       for retry on the daemon's next pass; all videos when [video] is omitted.
+                       Stop the daemon first: it reads the retry queue when a pass starts.
 
 <video> matches stored keys (_movies/<year>/<name>) as a case-insensitive substring;
 ambiguous matches are listed and the command aborts.`);
@@ -152,6 +158,33 @@ async function cmdReindex(db: LanceDBClient, needle: string) {
     console.log('\nReindex done.');
 }
 
+/**
+ * Frames a vision reply wrongly classified as credits were skipped and never stored, so they are
+ * the gaps between stored segments. Record each gap as a failed frame and drop the completion
+ * marker: the daemon's next pass then re-describes exactly those frames (plus the tail after the
+ * last segment, which a resumed run always re-checks) without touching the rest.
+ */
+async function cmdRecheckCredits(db: LanceDBClient, needle: string) {
+    const videos = needle ? await matchVideos(db, needle) : await db.listVideos();
+    const interval = config.ffmpeg.captureInterval;
+    let totalFrames = 0;
+    let queuedVideos = 0;
+    for (const v of videos) {
+        const gaps = uncoveredOffsets(await db.getSegments(v.videoPath), interval);
+        const existing = await db.getFailedFrameOffsets(v.videoPath);
+        const offsets = Array.from(new Set([...existing, ...gaps])).sort((a, b) => a - b);
+        if (gaps.length === 0) {
+            continue;
+        }
+        await db.recordFailedFrames(v.videoPath, offsets);
+        await db.clearCompletionMarker(v.videoPath);
+        console.log(`  ${v.videoPath}: ${gaps.length} frame(s) queued`);
+        totalFrames += gaps.length;
+        queuedVideos++;
+    }
+    console.log(`\nQueued ${totalFrames} frame(s) in ${queuedVideos} of ${videos.length} video(s) for the next indexing pass.`);
+}
+
 async function main() {
     const [command, ...rest] = process.argv.slice(2);
     if (!command || command === '--help' || command === '-h') {
@@ -184,6 +217,9 @@ async function main() {
             break;
         case 'reindex':
             await cmdReindex(db, needle);
+            break;
+        case 'recheck-credits':
+            await cmdRecheckCredits(db, needle);
             break;
     }
 }

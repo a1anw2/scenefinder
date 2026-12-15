@@ -3,6 +3,9 @@ import axios from 'axios';
 import type { AxiosInstance } from 'axios';
 import { config } from '../config/index.js';
 import type { MovieContext } from './video-path.js';
+import { normalizeCreditsMarker } from './credits.js';
+
+export { isCreditsDescription } from './credits.js';
 
 const VISION_TIMEOUT_MS = 120_000;
 const MAX_ATTEMPTS = 3;
@@ -21,8 +24,6 @@ const MISSING_IMAGE_HINTS = [
     'no image attached',
 ];
 
-/** Marker prefix the model uses to indicate a credit sequence. */
-const CREDITS_MARKER = '[CREDITS]';
 
 function apiOrigin(url: string): string {
     const parsed = new URL(url);
@@ -47,8 +48,9 @@ function buildVisionMessages(imageBase64: string, offsetSeconds: number, movieCo
         'For each frame, determine whether it is (A) a movie scene or (B) a credit sequence. ' +
         'Credit sequences include opening credits, closing credits, rolling text, cast lists, ' +
         'or any frame dominated by text over a uniform/dark background. ' +
-        'If it is a credit, start your response with [CREDITS] followed by a brief note. ' +
-        'If it is a scene, provide a concise description including characters, setting, actions, and mood. ' +
+        'Only if it is a credit, start your response with [CREDITS] followed by a brief note. ' +
+        'If it is a scene, do not write [CREDITS], A, B or any other label, and do not mention credits: ' +
+        'start directly with a concise description including characters, setting, actions, and mood. ' +
         'Keep descriptions under 50 words. ' +
         'If the frame is completely black or blank, say so briefly.';
     const userPrompt = `Describe this movie scene at ${formatOffset(offsetSeconds)}. ` +
@@ -77,10 +79,11 @@ function buildVisionMessages(imageBase64: string, offsetSeconds: number, movieCo
 
 /**
  * Models sometimes prefix scene descriptions with their A/B classification marker ("[A]",
- * "(A)", "[A scene]"). That is prompt formatting, not content: strip it so it does not pollute
- * the embedding or the search display. The [CREDITS] marker is never matched here.
+ * "(A)", "[A scene]", "[A movie scene]", even "[B]" before a scene description). That is prompt
+ * formatting, not content: strip it so it does not pollute the embedding or the search display.
+ * The [CREDITS] marker is never matched here.
  */
-const SCENE_MARKER_PREFIX = /^\s*(?:\[\s*A\s*\]|\(\s*A\s*\)|\[\s*A\s+scene\s*\])\s*/i;
+const SCENE_MARKER_PREFIX = /^\s*(?:\[\s*[AB]\s*\]|\(\s*A\s*\)|\[\s*A\s+(?:movie\s+)?scene\s*\])\s*/i;
 
 /** Remove a leading A/B classification marker from a description, if present. */
 export function stripSceneMarker(text: string): string {
@@ -96,12 +99,11 @@ function parseDescription(data: unknown): string {
     if (looksLikeMissingImage(content)) {
         throw new Error(`LM Studio did not receive the image (model replied: ${content.slice(0, 120)})`);
     }
-    return stripSceneMarker(content);
-}
-
-/** Check if the description indicates a credit sequence. */
-export function isCreditsDescription(description: string): boolean {
-    return description.startsWith(CREDITS_MARKER);
+    const description = stripSceneMarker(normalizeCreditsMarker(content));
+    if (!description) {
+        throw new Error(`LM Studio returned only a credits verdict, no description (model replied: ${content.slice(0, 120)})`);
+    }
+    return description;
 }
 
 function sleep(ms: number): Promise<void> {

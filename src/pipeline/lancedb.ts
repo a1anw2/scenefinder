@@ -447,6 +447,16 @@ export class LanceDBClient {
         return count > 0;
     }
 
+    /** Every stored segment's [start, end) span for a video key. */
+    async getSegments(videoPath: string): Promise<Array<{ startSeconds: number; endSeconds: number }>> {
+        if (!this.table) {
+            throw new Error('LanceDB table not initialized');
+        }
+        const escapedPath = videoPath.replace(/'/g, "''");
+        const rows = await this.table.query().where(`video_path = '${escapedPath}'`).select(['start_seconds', 'end_seconds']).toArray();
+        return rows.map((row) => ({ startSeconds: Number(row.start_seconds), endSeconds: Number(row.end_seconds) }));
+    }
+
     /**
      * How far ingestion of one video got: segment count and the largest end_seconds stored.
      * Returns null when the video has no rows. Used by ingest to resume interrupted runs.
