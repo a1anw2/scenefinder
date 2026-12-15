@@ -225,6 +225,9 @@ function renderStatusPage(snap: StatusSnapshot): string {
   <thead><tr><th>State</th><th>Movie</th><th style="text-align:right">Scenes</th><th style="text-align:right">Indexed through</th><th style="text-align:right">Duration</th></tr></thead>
   <tbody id="rows"></tbody>
 </table>
+<!-- The data must come before the script that reads it: an inline script runs as soon as it is
+     parsed, before any later element exists. -->
+<script type="application/json" id="boot">${data.replace(/</g, '\\u003c')}</script>
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = (s) => {
@@ -272,7 +275,6 @@ async function refresh() {
 render(JSON.parse(document.getElementById('boot').textContent));
 setInterval(refresh, 15000);
 </script>
-<script type="application/json" id="boot">${data.replace(/</g, '\\u003c')}</script>
 </body>
 </html>`;
 }
