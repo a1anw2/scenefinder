@@ -189,8 +189,19 @@ try {
     userConfig = JSON.parse(
         readFileSync(configPath, 'utf-8'),
     ) as Partial<AppConfig>;
-} catch {
-    // config.json not found — use defaults
+} catch (error) {
+    // Fall back to defaults, but say so: config.json is gitignored, so a fresh clone or deploy
+    // runs without it, and the defaults leave no library path, no auth and a localhost LLM.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        console.warn(
+            `config.json not found at ${configPath} — using built-in defaults. Copy config-sample.json to config.json and edit it.`,
+        );
+    } else {
+        console.warn(
+            `config.json at ${configPath} could not be read or parsed — using built-in defaults:`,
+            error instanceof Error ? error.message : String(error),
+        );
+    }
 }
 
 export const config: AppConfig = mergeConfig(defaults, userConfig);
