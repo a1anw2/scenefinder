@@ -31,5 +31,14 @@
     "ts-node": "^10.9.2",
     "tsx": "^4.23.0",
     "typescript": "^6.0.3"
+  },
+  "allowScripts": {
+    "sharp@0.34.5": true,
+    "sharp@0.33.5": true,
+    "sharp@0.35.3": true,
+    "onnxruntime-node@1.19.2": true,
+    "onnxruntime-node@1.24.3": true,
+    "esbuild@0.28.1": true,
+    "protobufjs@7.6.5": true
   }
 }
