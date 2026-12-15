@@ -26,7 +26,7 @@
     "path": "/usr/bin/ffmpeg",
     "inputPath": "input.mp4",
     "outputDir": "./output",
-    "captureInterval": 10
+    "captureInterval": 20
   },
   "server": {
     "host": "0.0.0.0",
@@ -37,5 +37,19 @@
   "cache": {
     "dir": "./cache/frames",
     "maxAgeHours": 24
+  },
+  "search": {
+    "dedupWindowSeconds": 40
+  },
+  "ingest": {
+    "duplicateThreshold": 10,
+    "completionToleranceSeconds": 300
+  },
+  "scheduler": {
+    "enabled": true,
+    "time": "03:00",
+    "indexOnStartup": true,
+    "libraryPath": "",
+    "lockFile": "./scenefinder-daemon.pid"
   }
 }

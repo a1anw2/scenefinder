@@ -2,6 +2,7 @@
 import axios from 'axios';
 import type { AxiosInstance } from 'axios';
 import { config } from '../config/index.js';
+import type { MovieContext } from './video-path.js';
 
 const VISION_TIMEOUT_MS = 120_000;
 const MAX_ATTEMPTS = 3;
@@ -41,7 +42,7 @@ function formatOffset(offsetSeconds: number): string {
     return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }
 
-function buildVisionMessages(imageBase64: string, offsetSeconds: number) {
+function buildVisionMessages(imageBase64: string, offsetSeconds: number, movieContext?: MovieContext) {
     const systemPrompt = 'You are a helpful assistant that analyzes movie frames. ' +
         'For each frame, determine whether it is (A) a movie scene or (B) a credit sequence. ' +
         'Credit sequences include opening credits, closing credits, rolling text, cast lists, ' +
@@ -52,6 +53,13 @@ function buildVisionMessages(imageBase64: string, offsetSeconds: number) {
         'If the frame is completely black or blank, say so briefly.';
     const userPrompt = `Describe this movie scene at ${formatOffset(offsetSeconds)}. ` +
         'Use only what you see in the attached image.';
+    let groundedPrompt = userPrompt;
+    if (movieContext?.title) {
+        const yearPart = movieContext.year ? ` (${movieContext.year})` : '';
+        groundedPrompt += ` This frame is from the film "${movieContext.title}"${yearPart}. ` +
+            'Use the title only as context: you may name a character or actor only if you are highly confident ' +
+            'from what you see, and never invent plot or dialogue that is not visible in the frame.';
+    }
     return [
         { role: 'system', content: systemPrompt },
         {
@@ -61,10 +69,22 @@ function buildVisionMessages(imageBase64: string, offsetSeconds: number) {
                     type: 'image_url',
                     image_url: { url: `data:image/jpeg;base64,${imageBase64}` },
                 },
-                { type: 'text', text: userPrompt },
+                { type: 'text', text: groundedPrompt },
             ],
         },
     ];
+}
+
+/**
+ * Models sometimes prefix scene descriptions with their A/B classification marker ("[A]",
+ * "(A)", "[A scene]"). That is prompt formatting, not content: strip it so it does not pollute
+ * the embedding or the search display. The [CREDITS] marker is never matched here.
+ */
+const SCENE_MARKER_PREFIX = /^\s*(?:\[\s*A\s*\]|\(\s*A\s*\)|\[\s*A\s+scene\s*\])\s*/i;
+
+/** Remove a leading A/B classification marker from a description, if present. */
+export function stripSceneMarker(text: string): string {
+    return text.replace(SCENE_MARKER_PREFIX, '');
 }
 
 function parseDescription(data: unknown): string {
@@ -76,7 +96,7 @@ function parseDescription(data: unknown): string {
     if (looksLikeMissingImage(content)) {
         throw new Error(`LM Studio did not receive the image (model replied: ${content.slice(0, 120)})`);
     }
-    return content;
+    return stripSceneMarker(content);
 }
 
 /** Check if the description indicates a credit sequence. */
@@ -99,7 +119,7 @@ export class LMStudioClient {
         });
     }
 
-    async describeScene(imageBase64: string, offsetSeconds: number): Promise<string> {
+    async describeScene(imageBase64: string, offsetSeconds: number, movieContext?: MovieContext): Promise<string> {
         if (!imageBase64) {
             throw new Error('Cannot describe scene: image base64 payload is empty');
         }
@@ -108,7 +128,7 @@ export class LMStudioClient {
             try {
                 const response = await this.client.post('/v1/chat/completions', {
                     model: config.ai.model,
-                    messages: buildVisionMessages(imageBase64, offsetSeconds),
+                    messages: buildVisionMessages(imageBase64, offsetSeconds, movieContext),
                     temperature: 0.7,
                     max_tokens: 512,
                 });
@@ -139,6 +159,6 @@ export class LMStudioClient {
 
 export const lmStudioClient = new LMStudioClient();
 
-export async function describeScene(imageBase64: string, offsetSeconds: number): Promise<string> {
-    return lmStudioClient.describeScene(imageBase64, offsetSeconds);
+export async function describeScene(imageBase64: string, offsetSeconds: number, movieContext?: MovieContext): Promise<string> {
+    return lmStudioClient.describeScene(imageBase64, offsetSeconds, movieContext);
 }

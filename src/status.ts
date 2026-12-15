@@ -1,0 +1,203 @@
+/**
+ * /status reporting: merges the on-disk library scan, the LanceDB index, and (when hosted by
+ * the daemon) live indexing state into one report. Disk/index data is cached briefly so that
+ * page refreshes don't hammer ffprobe and the filesystem.
+ */
+import path from 'node:path';
+import { config } from './config/index.js';
+import { LanceDBClient } from './pipeline/lancedb.js';
+import { findVideoFiles, probeDurationSeconds } from './pipeline/ingest.js';
+import { normalizeVideoPath } from './pipeline/video-path.js';
+
+export interface RuntimeStatus {
+    /** True while an indexing pass (startup or nightly) is processing videos. */
+    passRunning: boolean;
+    /** Why the current/last pass started: 'startup' | 'nightly'. */
+    reason?: string;
+    /** The video being processed right now (null between movies). */
+    currentVideo?: string | null;
+    /** Position of currentVideo within the pass, e.g. 3 of 12. */
+    currentIndex?: number;
+    currentCount?: number;
+    /** ISO timestamp of the last finished pass. */
+    lastPassFinishedAt?: string;
+    lastPassSummary?: string;
+    /** ISO timestamp of the next scheduled nightly pass, when scheduling is enabled. */
+    nextPassAt?: string;
+}
+
+export type VideoState = 'indexed' | 'partial' | 'not-started' | 'missing';
+
+export interface VideoStatus {
+    /** Stored `_movies/<year>/<name>` key. */
+    videoPath: string;
+    /** On disk at this absolute path (false only for 'missing'). */
+    filePath: string;
+    state: VideoState;
+    scenes: number;
+    /** Seconds indexed so far (end of last stored segment), null when no rows. */
+    indexedThrough: number | null;
+    /** ffprobe duration in seconds, null when unknown/missing. */
+    durationSeconds: number | null;
+}
+
+export interface StatusReport {
+    generatedAt: string;
+    libraryPath: string;
+    totals: {
+        videos: number;
+        indexed: number;
+        partial: number;
+        notStarted: number;
+        missing: number;
+        scenes: number;
+    };
+    videos: VideoStatus[];
+}
+
+export interface StatusSnapshot extends StatusReport {
+    /** Live daemon state, null when hosted standalone (npm run server). */
+    runtime: RuntimeStatus | null;
+}
+
+/** Library directory the daemon/status scan walks: scheduler.libraryPath, else <media.root>/_movies. */
+export function resolveLibraryPath(): string {
+    if (config.scheduler.libraryPath) {
+        return config.scheduler.libraryPath;
+    }
+    return config.media.root ? path.join(config.media.root, '_movies') : '';
+}
+
+export function formatDuration(seconds: number | null): string {
+    if (seconds == null || !Number.isFinite(seconds)) {
+        return '—';
+    }
+    const total = Math.floor(seconds);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h > 0
+        ? `${h}h ${String(m).padStart(2, '0')}m`
+        : `${m}m ${String(s).padStart(2, '0')}s`;
+}
+
+const CACHE_TTL_MS = 30_000;
+let cache: { at: number; report: StatusReport } | null = null;
+let inflight: Promise<StatusReport> | null = null;
+
+/**
+ * Current state of the library vs the index. Results are cached for 30 s; concurrent callers
+ * share one in-flight computation. The daemon overlays fresh runtime state on top at serve time.
+ */
+export async function computeStatusReport(
+    db: LanceDBClient,
+): Promise<StatusReport> {
+    if (cache && Date.now() - cache.at < CACHE_TTL_MS) {
+        return cache.report;
+    }
+    if (inflight) {
+        return inflight;
+    }
+    inflight = computeStatusReportUncached(db)
+        .then((report) => {
+            cache = { at: Date.now(), report };
+            return report;
+        })
+        .finally(() => {
+            inflight = null;
+        });
+    return inflight;
+}
+
+async function computeStatusReportUncached(
+    db: LanceDBClient,
+): Promise<StatusReport> {
+    // The table handle is a per-process snapshot: pick up rows written by other processes
+    // (a separate daemon, `npm run manage`) before comparing library against index.
+    await db.refreshTable();
+    const libraryPath = resolveLibraryPath();
+    const tolerance = config.ingest.completionToleranceSeconds;
+
+    const indexed = new Map(
+        (await db.listVideos()).map((v) => [v.videoPath, v]),
+    );
+
+    // On-disk scan (year-first ordering comes free from findVideoFiles).
+    const diskFiles: string[] = libraryPath
+        ? await findVideoFiles(libraryPath)
+        : [];
+    const diskKeys = new Set(diskFiles.map((f) => normalizeVideoPath(f)));
+
+    const videos: VideoStatus[] = [];
+    for (const file of diskFiles) {
+        const key = normalizeVideoPath(file);
+        const row = indexed.get(key);
+        const scenes = row?.count ?? 0;
+        const indexedThrough = row ? row.maxOffset : null;
+        if (scenes === 0) {
+            videos.push({
+                videoPath: key,
+                filePath: file,
+                state: 'not-started',
+                scenes: 0,
+                indexedThrough: null,
+                durationSeconds: null,
+            });
+            continue;
+        }
+        // Only movies with rows need a duration probe to decide indexed vs partial.
+        const duration = await probeDurationSeconds(file);
+        const complete =
+            duration != null && indexedThrough != null
+                ? indexedThrough >= duration - tolerance
+                : false;
+        videos.push({
+            videoPath: key,
+            filePath: file,
+            state: complete ? 'indexed' : 'partial',
+            scenes,
+            indexedThrough,
+            durationSeconds: duration,
+        });
+    }
+
+    // Indexed rows whose file is no longer on disk (library pruned/renamed/moved).
+    for (const [key, row] of indexed) {
+        if (!diskKeys.has(key)) {
+            videos.push({
+                videoPath: key,
+                filePath: '',
+                state: 'missing',
+                scenes: row.count,
+                indexedThrough: row.maxOffset,
+                durationSeconds: null,
+            });
+        }
+    }
+
+    const order: Record<VideoState, number> = {
+        missing: 0,
+        partial: 1,
+        'not-started': 2,
+        indexed: 3,
+    };
+    videos.sort(
+        (a, b) =>
+            order[a.state] - order[b.state] ||
+            a.videoPath.localeCompare(b.videoPath),
+    );
+
+    return {
+        generatedAt: new Date().toISOString(),
+        libraryPath,
+        totals: {
+            videos: videos.length,
+            indexed: videos.filter((v) => v.state === 'indexed').length,
+            partial: videos.filter((v) => v.state === 'partial').length,
+            notStarted: videos.filter((v) => v.state === 'not-started').length,
+            missing: videos.filter((v) => v.state === 'missing').length,
+            scenes: videos.reduce((sum, v) => sum + v.scenes, 0),
+        },
+        videos,
+    };
+}

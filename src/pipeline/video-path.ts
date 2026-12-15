@@ -30,3 +30,24 @@ export function resolveVideoPath(videoKey: string, root: string): string {
     }
     return path.join(root, videoKey);
 }
+
+export interface MovieContext {
+    title: string;
+    year: number | null;
+}
+
+/**
+ * Pull a grounding hint out of the stored video key, e.g. "_movies/2009/Up in the Air {tmdb-22947}.mp4"
+ * yields { title: "Up in the Air", year: 2009 }. The year comes from a 4-digit directory directly
+ * above the file; the title is the filename without extension and without a trailing "{tmdb-…}"
+ * id. Bare keys fall back to the filename stem and a null year.
+ */
+export function parseMovieContext(videoKey: string): MovieContext {
+    const parts = videoKey.split(/[\\/]/).filter(Boolean);
+    const file = parts.length > 0 ? parts[parts.length - 1] : videoKey;
+    const parent = parts.length > 1 ? parts[parts.length - 2] : '';
+    const year = /^\d{4}$/.test(parent) ? Number(parent) : null;
+    const stem = file.replace(/\.[^.]+$/, '');
+    const title = stem.replace(/\s*\{tmdb-\d+\}\s*$/, '').trim();
+    return { title: title || stem, year };
+}

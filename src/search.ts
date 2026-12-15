@@ -41,12 +41,16 @@ async function main() {
         process.exit(1);
     }
     const embedding = await generateEmbedding(query, config);
-    const results = await db.searchScenes(query, embedding, limit);
+    const { results, collapsedCount } = await db.searchScenesDeduped(embedding, limit);
     if (results.length === 0) {
         console.log('No results found.');
         return;
     }
-    console.log(`\nFound ${results.length} result(s) for: "${query}"\n`);
+    console.log(`\nFound ${results.length} result(s) for: "${query}"`);
+    if (collapsedCount > 0) {
+        console.log(`(${collapsedCount} near-duplicate hit(s) from the same scenes collapsed.)`);
+    }
+    console.log();
     console.log('─'.repeat(80));
     if (saveFramesDir) {
         await fs.mkdir(saveFramesDir, { recursive: true });
@@ -90,7 +94,11 @@ function parseArgs(args: string[]): ParsedArgs {
 }
 
 function printResult(result: Record<string, unknown>) {
-    const time = formatTime(result.offset_seconds as number);
+    const start = result.start_seconds as number;
+    const end = result.end_seconds as number;
+    const time = end - start > config.ffmpeg.captureInterval
+        ? `${formatTime(start)} – ${formatTime(end)}`
+        : formatTime(start);
     console.log(`File:  ${result.video_path}`);
     console.log(`Time:  ${time}`);
     console.log(`Desc:  ${result.description}`);

@@ -7,13 +7,15 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "ts-node --esm src/index.ts",
+    "dev": "tsx src/index.ts",
     "lint": "prettier --check \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",
     "search": "tsx src/search.ts",
+    "manage": "tsx src/manage.ts",
     "inspect": "tsx src/inspect.js",
     "compact": "tsx src/compact.ts",
-    "server": "tsx src/server.ts"
+    "server": "tsx src/server.ts",
+    "daemon": "tsx src/daemon.ts"
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
