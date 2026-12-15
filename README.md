@@ -244,8 +244,9 @@ for videos indexed before markers existed, when its last scene is within
 is "partial" and will be resumed. `missing` means rows exist but the file is no longer at its
 library path (pruned, renamed, or moved — see `npm run manage check`).
 
-The same data as JSON lives at `/status.json` (used by the page itself; respects `server.authToken`
-via `?token=`). Disk/index data is cached for 30 s; the daemon runtime state is always fresh. The
+The same data as JSON lives at `/status.json` (used by the page itself). Both are open even when
+`server.authToken` is set: they show library and indexing progress (including file paths), but no
+scenes, frames or search. Disk/index data is cached for 30 s; the daemon runtime state is always fresh. The
 standalone server (`npm run server`) serves the page too, without the runtime section.
 
 ### Standalone server
@@ -266,6 +267,8 @@ If `server.authToken` is set, both endpoints require it:
 - `/mcp` — `Authorization: Bearer <token>` header
 - `/image/:id` — `?token=<token>` query parameter (so the URL is self-contained for whatever
   fetches it)
+
+`/status` and `/status.json` never require the token.
 
 Leaving `server.authToken` empty runs the server with no auth. Since it binds `0.0.0.0` by
 default and can serve files from your media library, only do this on a trusted network.

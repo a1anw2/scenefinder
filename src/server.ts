@@ -1,7 +1,8 @@
 /**
  * HTTP entry point: serves the search_scene MCP tool at /mcp and cached/extracted frame images
  * at /image/:id. Auth (Authorization: Bearer / ?token=) is enforced only when
- * config.server.authToken is set — it's opt-in, not required.
+ * config.server.authToken is set — it's opt-in, not required. /status and /status.json are
+ * always open: they show only library and indexing progress, not scenes or frames.
  *
  * Exports startServer(db) so the daemon (src/daemon.ts) can host the server in-process; when run
  * directly (`npm run server`) it starts a standalone server on its own LanceDBClient.
@@ -276,24 +277,13 @@ setInterval(refresh, 15000);
 </html>`;
 }
 
+/** Serves /status and /status.json. No auth: the report holds no scenes, frames or search access. */
 async function handleStatusRequest(
-    req: http.IncomingMessage,
     res: http.ServerResponse,
     db: LanceDBClient,
     asJson: boolean,
     getRuntime?: () => RuntimeStatus | null,
 ) {
-    const authHeader = req.headers.authorization;
-    const bearerToken = authHeader?.startsWith('Bearer ')
-        ? authHeader.slice('Bearer '.length)
-        : undefined;
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    if (
-        !isAuthorized(bearerToken ?? url.searchParams.get('token') ?? undefined)
-    ) {
-        res.writeHead(401).end('Unauthorized');
-        return;
-    }
     try {
         const report = await computeStatusReport(db);
         const rt = getRuntime?.() ?? null;
@@ -371,7 +361,6 @@ export async function startServer(
         if (url.pathname === '/status' || url.pathname === '/status.json') {
             if (req.method === 'GET') {
                 void handleStatusRequest(
-                    req,
                     res,
                     db,
                     url.pathname === '/status.json',
