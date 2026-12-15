@@ -20,6 +20,8 @@ import {
     findVideoFiles,
     processVideo,
     flushPending,
+    getIngestActivity,
+    getIngestProgress,
     hasWrittenScenes,
 } from './pipeline/ingest.js';
 import { startServer, type ServerHandle } from './server.js';
@@ -115,7 +117,12 @@ async function main() {
     // Live state surfaced by the /status page; mutated by runIndexingPass/scheduler below.
     const runtime: RuntimeStatus = { passRunning: false };
     const handle: ServerHandle = await startServer(db, {
-        getRuntime: () => ({ ...runtime }),
+        getRuntime: () => ({
+            ...runtime,
+            passStats: runtime.passStats ? { ...runtime.passStats } : undefined,
+            movie: getIngestProgress(),
+            activity: getIngestActivity(),
+        }),
     });
 
     const runIndexingPass = async (reason: string) => {
@@ -127,6 +134,14 @@ async function main() {
         }
         runtime.passRunning = true;
         runtime.reason = reason;
+        runtime.passStartedAt = new Date().toISOString();
+        const stats = {
+            alreadyIndexed: 0,
+            indexed: 0,
+            incomplete: 0,
+            failed: 0,
+        };
+        runtime.passStats = stats;
         runtime.currentVideo = null;
         runtime.currentIndex = undefined;
         runtime.currentCount = undefined;
@@ -170,8 +185,22 @@ async function main() {
                 runtime.currentIndex = i + 1;
                 runtime.currentVideo = videoPath;
                 try {
-                    await processVideo(videoPath, db, processor);
+                    const outcome = await processVideo(
+                        videoPath,
+                        db,
+                        processor,
+                    );
+                    if (outcome === 'already-indexed') {
+                        stats.alreadyIndexed++;
+                    } else if (outcome === 'indexed') {
+                        stats.indexed++;
+                    } else if (outcome === 'incomplete') {
+                        stats.incomplete++;
+                    } else {
+                        stats.failed++;
+                    }
                 } catch (error) {
+                    stats.failed++;
                     console.error(
                         `[${reason}] Failed to process ${path.basename(videoPath)}:`,
                         error instanceof Error ? error.message : String(error),

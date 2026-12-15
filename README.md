@@ -153,7 +153,7 @@ The pipeline:
    seeking and thumbnails use. Videos are stored under a mount-independent `_movies/<year>/<name>`
    key, so the index keeps working when your media library's mount point changes (see `media.root`).
 
-**Resume:** indexing is restart-safe. When a video's ingestion finishes cleanly, a completion marker is written to LanceDB (keyed on the file's size and mtime); later passes skip marked videos without re-extracting frames or re-sending credits to the model, and any edit to the file invalidates the marker. Videos without a valid marker resume from the first frame past the end of the last stored segment — as a fallback, one is also treated as done when its last segment is within `ingest.completionToleranceSeconds` (default 300 s) of its ffprobe-reported duration. Frames that failed during a run (e.g. an LM Studio outage partway through a movie) are recorded in LanceDB with their offset in the movie and retried on the next pass even though they fall inside the already-indexed range; while any retry is pending, the completion shortcuts above are disabled until the movie goes through cleanly. Use `manage reindex` to force a full re-ingest from scratch.
+**Resume:** indexing is restart-safe. When a video's ingestion finishes cleanly, a completion marker is written to LanceDB (keyed on the file's size and mtime); later passes skip marked videos without re-extracting frames or re-sending credits to the model, and any edit to the file invalidates the marker. Videos without a valid marker resume from the first frame past the end of the last stored segment, and ffmpeg seeks straight to that point instead of decoding the movie from the start — as a fallback, one is also treated as done when its last segment is within `ingest.completionToleranceSeconds` (default 300 s) of its ffprobe-reported duration. Frames that failed during a run (e.g. an LM Studio outage partway through a movie) are recorded in LanceDB with their offset in the movie and retried on the next pass even though they fall inside the already-indexed range; while any retry is pending, the completion shortcuts above are disabled until the movie goes through cleanly. Use `manage reindex` to force a full re-ingest from scratch.
 
 ### Search scenes
 
@@ -238,7 +238,11 @@ http://<server.publicUrl>/status
 indexed, partially indexed, not started, or missing from disk, plus per-movie scene counts,
 how far each is indexed, and its duration. While the daemon is indexing it also shows the live
 pass state (reason, which movie is being processed, position in the pass) and when the next
-nightly pass is due. A movie counts as "indexed" when it carries a valid completion marker (or,
+nightly pass is due. For the movie in progress it shows the stage (extracting frames,
+describing, saving), frames done out of total, new scenes, near-duplicates, credits skipped and
+failures, the rate and an estimated finish time. Panels below list the latest scene
+descriptions, recently finished movies and recent errors. The page refreshes every 5 s. Movies
+are listed in the order the indexer works through them: newest year first. A movie counts as "indexed" when it carries a valid completion marker (or,
 for videos indexed before markers existed, when its last scene is within
 `ingest.completionToleranceSeconds` of its ffprobe-reported duration) — everything else with rows
 is "partial" and will be resumed. `missing` means rows exist but the file is no longer at its

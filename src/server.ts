@@ -214,6 +214,20 @@ function renderStatusPage(snap: StatusSnapshot): string {
   .badge.partial { background: #3a2f14; color: #e0b64f; }
   .badge.not-started { background: #1c2b3a; color: #6fa8dc; }
   .badge.missing { background: #3a1c1c; color: #e06c6c; }
+  .badge.incomplete, .badge.error, .badge.no-frames { background: #3a1c1c; color: #e06c6c; }
+  .movie { margin-top: 10px; padding-top: 10px; border-top: 1px solid #2c313a; }
+  .movie .title { font-weight: 600; }
+  .muted { color: #8b929e; }
+  .bar { height: 8px; background: #2c313a; border-radius: 4px; overflow: hidden; margin: 6px 0; }
+  .bar > div { height: 100%; background: #e0b64f; }
+  .stats { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; }
+  .activity { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .panel { background: #1e222a; border: 1px solid #2c313a; border-radius: 8px; padding: 10px 14px; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; color: #8b929e; margin: 0 0 6px; }
+  .panel ul { list-style: none; margin: 0; padding: 0; }
+  .panel li { padding: 4px 0; border-bottom: 1px solid #262b33; font-size: 13px; }
+  .panel li:last-child { border-bottom: 0; }
+  .err { color: #e06c6c; }
 </style>
 </head>
 <body>
@@ -221,6 +235,7 @@ function renderStatusPage(snap: StatusSnapshot): string {
 <div class="meta" id="meta">Loading…</div>
 <div class="runtime" id="runtime"></div>
 <div class="chips" id="chips"></div>
+<div class="activity" id="activity"></div>
 <table>
   <thead><tr><th>State</th><th>Movie</th><th style="text-align:right">Scenes</th><th style="text-align:right">Indexed through</th><th style="text-align:right">Duration</th></tr></thead>
   <tbody id="rows"></tbody>
@@ -235,20 +250,84 @@ const fmt = (s) => {
   const t = Math.floor(s), h = Math.floor(t/3600), m = Math.floor((t%3600)/60), sec = t%60;
   return h > 0 ? h + 'h ' + String(m).padStart(2,'0') + 'm' : m + 'm ' + String(sec).padStart(2,'0') + 's';
 };
+const pct = (a, b) => (b > 0 ? Math.min(100, Math.round((a / b) * 100)) : 0);
+const bar = (p) => '<div class="bar"><div style="width:' + p + '%"></div></div>';
+const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
+const since = (iso, now) => (iso ? Math.max(0, (now - new Date(iso).getTime()) / 1000) : 0);
+const STAGES = { checking: 'Checking what is already indexed', extracting: 'Extracting frames', describing: 'Describing frames', saving: 'Saving scenes' };
+function renderMovie(m, now) {
+  if (!m) return '<div class="movie muted">Between movies…</div>';
+  let html = '<div class="movie"><div class="title">' + esc(m.videoPath) + '</div>' +
+    '<div class="muted">' + esc(STAGES[m.stage] || m.stage) + ' · movie started ' + clock(m.startedAt) +
+    ' (' + fmt(since(m.startedAt, now)) + ' ago)' +
+    (m.durationSeconds ? ' · length ' + fmt(m.durationSeconds) : '') +
+    (m.resumeFromSeconds != null ? ' · resumed from ' + fmt(m.resumeFromSeconds) : '') + '</div>';
+  if (m.stage === 'extracting') {
+    const done = m.extractedThroughSeconds;
+    const from = m.resumeFromSeconds || 0;
+    if (done != null && m.durationSeconds) {
+      const frac = (done - from) / Math.max(1, m.durationSeconds - from);
+      const elapsed = since(m.stageStartedAt, now);
+      const left = frac > 0.02 ? elapsed / frac - elapsed : null;
+      html += bar(pct(done, m.durationSeconds)) +
+        '<div class="stats"><span>ffmpeg at ' + fmt(done) + ' of ' + fmt(m.durationSeconds) + '</span>' +
+        (left != null ? '<span>about ' + fmt(left) + ' left</span>' : '') + '</div>';
+    } else {
+      html += '<div class="stats"><span>ffmpeg running for ' + fmt(since(m.stageStartedAt, now)) + '</span></div>';
+    }
+  } else if (m.stage === 'describing' || m.stage === 'saving') {
+    const mins = since(m.stageStartedAt, now) / 60;
+    const rate = mins > 0.25 && m.framesDone > 0 ? m.framesDone / mins : null;
+    const left = rate ? (m.framesTotal - m.framesDone) / rate * 60 : null;
+    html += bar(pct(m.framesDone, m.framesTotal)) +
+      '<div class="stats"><span><b>' + m.framesDone + '</b> of ' + m.framesTotal + ' frames</span>' +
+      '<span>' + m.scenes + ' new scenes</span><span>' + m.nearDuplicates + ' near-duplicates</span>' +
+      '<span>' + m.credits + ' credits skipped</span>' +
+      '<span' + (m.failed ? ' class="err"' : '') + '>' + m.failed + ' failed</span>' +
+      (rate ? '<span>' + rate.toFixed(1) + ' frames/min</span>' : '') +
+      (left != null ? '<span>about ' + fmt(left) + ' left (done ~' + clock(new Date(now + left * 1000).toISOString()) + ')</span>' : '') +
+      '</div>';
+  }
+  return html + '</div>';
+}
+function renderActivity(a) {
+  if (!a) return '';
+  const scenes = a.recentScenes.map((s) =>
+    '<li><span class="muted">' + clock(s.at) + ' · ' + esc(s.videoPath.split('/').pop()) + ' @ ' + fmt(s.offsetSeconds) + '</span><br>' +
+    esc(s.description.length > 220 ? s.description.slice(0, 220) + '…' : s.description) + '</li>').join('');
+  const movies = a.recentMovies.map((m) =>
+    '<li><span class="badge ' + esc(m.outcome) + '">' + esc(m.outcome) + '</span> ' + esc(m.videoPath.split('/').slice(-2).join('/')) +
+    '<br><span class="muted">' + clock(m.finishedAt) + ' · ' + m.scenes + ' new scenes · ' + fmt(m.elapsedSeconds) +
+    (m.failedFrames ? ' · <span class="err">' + m.failedFrames + ' failed frames</span>' : '') + '</span></li>').join('');
+  const errors = a.recentErrors.map((e) =>
+    '<li><span class="muted">' + clock(e.at) + ' · ' + esc(e.videoPath.split('/').pop()) + '</span><br><span class="err">' + esc(e.message) + '</span></li>').join('');
+  return '<div class="panel"><h2>Latest scenes</h2><ul>' + (scenes || '<li class="muted">None yet in this run.</li>') + '</ul></div>' +
+    '<div class="panel"><h2>Finished movies</h2><ul>' + (movies || '<li class="muted">None yet in this run.</li>') + '</ul></div>' +
+    (errors ? '<div class="panel"><h2>Recent errors</h2><ul>' + errors + '</ul></div>' : '');
+}
 function render(snap) {
+  const now = new Date(snap.generatedAt).getTime();
   document.getElementById('meta').textContent =
     'Library: ' + (snap.libraryPath || '<not configured>') +
-    ' · generated ' + new Date(snap.generatedAt).toLocaleTimeString() +
-    ' · refreshes every 15 s';
+    ' · updated ' + new Date(snap.generatedAt).toLocaleTimeString() +
+    ' · refreshes every 5 s';
   const rt = snap.runtime;
+  const ps = rt && rt.passStats;
+  const passLine = ps
+    ? '<div class="muted">This pass (started ' + clock(rt.passStartedAt) + '): ' + ps.indexed + ' indexed, ' +
+      ps.alreadyIndexed + ' already indexed, ' + ps.incomplete + ' incomplete, ' + ps.failed + ' failed</div>'
+    : '';
   document.getElementById('runtime').innerHTML = !rt
     ? '<span class="dot idle"></span>Standalone server — no indexing runtime attached.'
     : rt.passRunning
       ? '<span class="dot run"></span><b>Indexing pass running (' + esc(rt.reason || '') + ')</b>' +
-        (rt.currentVideo ? ' — processing ' + (rt.currentIndex ?? '?') + '/' + (rt.currentCount ?? '?') + ': ' + esc(rt.currentVideo) : '')
+        (rt.currentIndex ? ' — movie ' + rt.currentIndex + ' of ' + (rt.currentCount ?? '?') : '') +
+        passLine + renderMovie(rt.movie, now)
       : '<span class="dot idle"></span>No pass running.' +
         (rt.nextPassAt ? ' Next nightly pass: ' + new Date(rt.nextPassAt).toLocaleString() : ' Scheduling disabled.') +
-        (rt.lastPassFinishedAt ? '<br><span style="color:#8b929e">Last pass: ' + esc(rt.lastPassSummary || '') + ' (' + new Date(rt.lastPassFinishedAt).toLocaleString() + ')</span>' : '');
+        (rt.lastPassFinishedAt ? '<br><span class="muted">Last pass: ' + esc(rt.lastPassSummary || '') + ' (' + new Date(rt.lastPassFinishedAt).toLocaleString() + ')</span>' : '') +
+        passLine;
+  document.getElementById('activity').innerHTML = renderActivity(rt && rt.activity);
   const t = snap.totals;
   document.getElementById('chips').innerHTML =
     '<div class="chip"><b>' + t.videos + '</b>videos</div>' +
@@ -256,7 +335,8 @@ function render(snap) {
     '<div class="chip partial"><b>' + t.partial + '</b>partial</div>' +
     '<div class="chip not-started"><b>' + t.notStarted + '</b>not started</div>' +
     '<div class="chip missing"><b>' + t.missing + '</b>missing</div>' +
-    '<div class="chip"><b>' + t.scenes + '</b>scene segments</div>';
+    '<div class="chip"><b>' + t.scenes + '</b>scene segments</div>' +
+    '<div class="chip' + (t.failedFrames ? ' missing' : '') + '"><b>' + (t.failedFrames ?? 0) + '</b>failed frames to retry</div>';
   const cur = rt && rt.passRunning ? rt.currentVideo : null;
   document.getElementById('rows').innerHTML = snap.videos.map((v) =>
     '<tr' + (cur && v.videoPath === cur ? ' class="current"' : '') + '>' +
@@ -273,7 +353,7 @@ async function refresh() {
   } catch (e) { /* keep last good render */ }
 }
 render(JSON.parse(document.getElementById('boot').textContent));
-setInterval(refresh, 15000);
+setInterval(refresh, 5000);
 </script>
 </body>
 </html>`;

@@ -80,6 +80,107 @@ let currentBatch: PendingScene[] | null = null;
  * of being left behind the resume point for good.
  */
 let currentFailures: { videoKey: string; offsets: Set<number> } | null = null;
+
+/** Where the movie being indexed is in its run, for the /status page. */
+export type IngestStage = 'checking' | 'extracting' | 'describing' | 'saving';
+
+export interface MovieProgress {
+    /** Stored `_movies/<year>/<name>` key. */
+    videoPath: string;
+    stage: IngestStage;
+    /** ISO timestamps: when this movie started, and when the current stage started. */
+    startedAt: string;
+    stageStartedAt: string;
+    /** ffprobe duration in seconds, null when unknown. */
+    durationSeconds: number | null;
+    /** Resume point when continuing an earlier run, else null. */
+    resumeFromSeconds: number | null;
+    /** While extracting: how far into the movie ffmpeg has got, in seconds. */
+    extractedThroughSeconds: number | null;
+    /** Frames this run will process (excludes frames covered by an earlier run). */
+    framesTotal: number;
+    framesDone: number;
+    /** Per-frame outcomes so far in this run. */
+    scenes: number;
+    nearDuplicates: number;
+    credits: number;
+    failed: number;
+}
+
+export interface RecentScene {
+    videoPath: string;
+    offsetSeconds: number;
+    description: string;
+    at: string;
+}
+
+export type MovieOutcome =
+    'already-indexed' | 'indexed' | 'incomplete' | 'no-frames' | 'error';
+
+export interface RecentMovie {
+    videoPath: string;
+    outcome: MovieOutcome;
+    scenes: number;
+    failedFrames: number;
+    elapsedSeconds: number;
+    finishedAt: string;
+}
+
+export interface RecentError {
+    videoPath: string;
+    message: string;
+    at: string;
+}
+
+export interface IngestActivity {
+    recentScenes: RecentScene[];
+    recentMovies: RecentMovie[];
+    recentErrors: RecentError[];
+}
+
+const RECENT_LIMIT = 8;
+let progress: MovieProgress | null = null;
+const activity: IngestActivity = {
+    recentScenes: [],
+    recentMovies: [],
+    recentErrors: [],
+};
+
+function pushRecent<T>(list: T[], item: T): void {
+    list.unshift(item);
+    if (list.length > RECENT_LIMIT) {
+        list.length = RECENT_LIMIT;
+    }
+}
+
+function recordError(videoKey: string, message: string): void {
+    pushRecent(activity.recentErrors, {
+        videoPath: videoKey,
+        message,
+        at: new Date().toISOString(),
+    });
+}
+
+function setStage(stage: IngestStage): void {
+    if (progress) {
+        progress.stage = stage;
+        progress.stageStartedAt = new Date().toISOString();
+    }
+}
+
+/** Snapshot of the movie being indexed in this process, or null between movies. */
+export function getIngestProgress(): MovieProgress | null {
+    return progress ? { ...progress } : null;
+}
+
+/** Recent scenes, finished movies and errors from this process, newest first. */
+export function getIngestActivity(): IngestActivity {
+    return {
+        recentScenes: [...activity.recentScenes],
+        recentMovies: [...activity.recentMovies],
+        recentErrors: [...activity.recentErrors],
+    };
+}
 let wroteAnyScenes = false;
 
 async function safeFlush(
@@ -95,9 +196,14 @@ async function safeFlush(
         batch.length = 0;
         return true;
     } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         console.error(
             `  ${path.basename(batch[0].videoPath)} — failed to write batch of ${batch.length} scene(s) — dropping and continuing.`,
-            error instanceof Error ? error.message : String(error),
+            message,
+        );
+        recordError(
+            batch[0].videoPath,
+            `Failed to write ${batch.length} scene(s): ${message}`,
         );
         batch.length = 0;
         return false;
@@ -180,9 +286,18 @@ export async function findVideoFiles(target: string): Promise<string[]> {
     return [];
 }
 
+/**
+ * Extract one frame every captureInterval seconds into outputDir. With startSeconds > 0 ffmpeg
+ * seeks there first (it must be a multiple of captureInterval) and numbers the files so that
+ * frame_N still sits at (N - 1) * captureInterval in the movie: a resumed run then only decodes
+ * the part of the movie it still needs. onProgress receives how far into the movie ffmpeg has
+ * got, in seconds.
+ */
 export async function extractFrames(
     videoPath: string,
     outputDir: string,
+    startSeconds = 0,
+    onProgress?: (seconds: number) => void,
 ): Promise<string[]> {
     await fs.mkdir(outputDir, { recursive: true });
     // Clear stale frames left by a crashed/interrupted run before extracting: otherwise files
@@ -197,16 +312,41 @@ export async function extractFrames(
             }
         }
     }
+    const interval = config.ffmpeg.captureInterval;
+    const seekArgs = startSeconds > 0 ? ['-ss', String(startSeconds)] : [];
+    const numberArgs =
+        startSeconds > 0
+            ? ['-start_number', String(Math.round(startSeconds / interval) + 1)]
+            : [];
     const ffmpeg = spawn(config.ffmpeg.path, [
+        ...seekArgs,
         '-i',
         videoPath,
         '-vf',
-        `fps=1/${config.ffmpeg.captureInterval}`,
+        `fps=1/${interval}`,
+        ...numberArgs,
         path.join(outputDir, `frame_%04d.jpg`),
     ]);
+    // Keep only the tail of stderr: ffmpeg writes a progress line every half second, which adds
+    // up over a two-hour movie. The tail holds the error message if it fails.
     let stderr = '';
     ffmpeg.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
+        const text = chunk.toString();
+        stderr = (stderr + text).slice(-4000);
+        if (onProgress) {
+            const times = [
+                ...text.matchAll(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/g),
+            ];
+            const last = times.at(-1);
+            if (last) {
+                onProgress(
+                    startSeconds +
+                        Number(last[1]) * 3600 +
+                        Number(last[2]) * 60 +
+                        Number(last[3]),
+                );
+            }
+        }
     });
     await new Promise<void>((res, rej) => {
         ffmpeg.on('close', (code) => {
@@ -352,9 +492,14 @@ async function processFrame(
             embedding,
         };
     } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         console.error(
             `  ${path.basename(videoKey)} — ${file}: ${index + 1} of ${total} failed — skipping.`,
-            error instanceof Error ? error.message : String(error),
+            message,
+        );
+        recordError(
+            videoKey,
+            `Frame at ${formatTime(offsetSeconds)} failed: ${message}`,
         );
         return { kind: 'error', offsetSeconds };
     } finally {
@@ -436,20 +581,75 @@ export async function processVideo(
     db: LanceDBClient,
     processor: ImageProcessor,
     force = false,
-) {
-    console.log(`\nProcessing: ${videoPath}`);
+): Promise<MovieOutcome> {
     const videoKey = normalizeVideoPath(videoPath);
+    const started = Date.now();
+    const now = new Date(started).toISOString();
+    progress = {
+        videoPath: videoKey,
+        stage: 'checking',
+        startedAt: now,
+        stageStartedAt: now,
+        durationSeconds: null,
+        resumeFromSeconds: null,
+        extractedThroughSeconds: null,
+        framesTotal: 0,
+        framesDone: 0,
+        scenes: 0,
+        nearDuplicates: 0,
+        credits: 0,
+        failed: 0,
+    };
+    let outcome: MovieOutcome = 'error';
+    try {
+        outcome = await processVideoRun(
+            videoPath,
+            videoKey,
+            db,
+            processor,
+            force,
+        );
+        return outcome;
+    } catch (error) {
+        recordError(
+            videoKey,
+            error instanceof Error ? error.message : String(error),
+        );
+        throw error;
+    } finally {
+        // Movies skipped as already indexed would flood the list on every pass; keep the rest.
+        if (outcome !== 'already-indexed') {
+            pushRecent(activity.recentMovies, {
+                videoPath: videoKey,
+                outcome,
+                scenes: progress?.scenes ?? 0,
+                failedFrames: progress?.failed ?? 0,
+                elapsedSeconds: Math.round((Date.now() - started) / 1000),
+                finishedAt: new Date().toISOString(),
+            });
+        }
+        progress = null;
+    }
+}
+
+async function processVideoRun(
+    videoPath: string,
+    videoKey: string,
+    db: LanceDBClient,
+    processor: ImageProcessor,
+    force: boolean,
+): Promise<MovieOutcome> {
+    console.log(`\nProcessing: ${videoPath}`);
 
     let fileStat: { size: number; mtimeMs: number };
     try {
         const stat = await fs.stat(videoPath);
         fileStat = { size: stat.size, mtimeMs: stat.mtimeMs };
     } catch (error) {
-        console.error(
-            `  Cannot stat ${videoPath} — skipping:`,
-            error instanceof Error ? error.message : String(error),
-        );
-        return;
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`  Cannot stat ${videoPath} — skipping:`, message);
+        recordError(videoKey, `Cannot read file: ${message}`);
+        return 'error';
     }
 
     let resumeAfterOffset = -1;
@@ -458,14 +658,16 @@ export async function processVideo(
     // hole would become permanent. Loaded here so both the "already complete" shortcuts and the
     // resume filter can account for them.
     const retryOffsets = new Set<number>();
+    let durationSeconds: number | null = null;
     if (!force) {
         const marker = await db.getCompletionMarker(videoKey);
         if (marker && validCompletionMarker(marker, fileStat)) {
             console.log(
                 `  Already fully indexed (completion marker from ${marker.markedAt}) — skipping.`,
             );
-            return;
+            return 'already-indexed';
         }
+        durationSeconds = await probeDurationSeconds(videoPath);
         for (const offset of await db.getFailedFrameOffsets(videoKey)) {
             retryOffsets.add(offset);
         }
@@ -474,37 +676,67 @@ export async function processVideo(
                 `  Retrying ${retryOffsets.size} previously failed frame(s).`,
             );
         }
-        const progress = await db.getVideoProgress(videoKey);
-        if (progress) {
-            const duration = await probeDurationSeconds(videoPath);
+        const stored = await db.getVideoProgress(videoKey);
+        if (stored) {
+            const duration = durationSeconds;
             if (
                 duration != null &&
                 retryOffsets.size === 0 &&
-                progress.maxOffset >=
+                stored.maxOffset >=
                     duration - config.ingest.completionToleranceSeconds
             ) {
                 console.log(
-                    `  Already fully indexed (${progress.count} scene(s) through ${formatTime(progress.maxOffset)} of ${formatTime(Math.floor(duration))}) — skipping.`,
+                    `  Already fully indexed (${stored.count} scene(s) through ${formatTime(stored.maxOffset)} of ${formatTime(Math.floor(duration))}) — skipping.`,
                 );
-                return;
+                return 'already-indexed';
             }
-            resumeAfterOffset = progress.maxOffset;
+            resumeAfterOffset = stored.maxOffset;
+            if (progress) {
+                progress.resumeFromSeconds = stored.maxOffset;
+            }
             console.log(
-                `  ${progress.count} scene(s) already indexed through ${formatTime(progress.maxOffset)}${duration != null ? ` of ${formatTime(Math.floor(duration))}` : ''} — resuming.`,
+                `  ${stored.count} scene(s) already indexed through ${formatTime(stored.maxOffset)}${duration != null ? ` of ${formatTime(Math.floor(duration))}` : ''} — resuming.`,
             );
             if (duration == null) {
                 console.warn(
-                    `  Could not probe duration — completion cannot be confirmed; frames before ${formatTime(progress.maxOffset)} will be skipped.`,
+                    `  Could not probe duration — completion cannot be confirmed; frames before ${formatTime(stored.maxOffset)} will be skipped.`,
                 );
             }
         }
     }
 
+    if (force) {
+        durationSeconds = await probeDurationSeconds(videoPath);
+    }
+    if (progress) {
+        progress.durationSeconds = durationSeconds;
+    }
+
     const outputDir = config.ffmpeg.outputDir;
-    const files = await extractFrames(videoPath, outputDir);
+    const interval = config.ffmpeg.captureInterval;
+    // On a resume, decode only from the resume point (rounded down to a frame boundary). Frames
+    // to retry from an earlier run can sit anywhere before it, so then extract the whole movie.
+    const startSeconds =
+        resumeAfterOffset > 0 && retryOffsets.size === 0
+            ? Math.floor(resumeAfterOffset / interval) * interval
+            : 0;
+    if (startSeconds > 0) {
+        console.log(`  Extracting frames from ${formatTime(startSeconds)}.`);
+    }
+    setStage('extracting');
+    const files = await extractFrames(
+        videoPath,
+        outputDir,
+        startSeconds,
+        (seconds) => {
+            if (progress) {
+                progress.extractedThroughSeconds = seconds;
+            }
+        },
+    );
     if (files.length === 0) {
         console.warn(`  No frames extracted from ${videoPath}`);
-        return;
+        return 'no-frames';
     }
     const batch: PendingScene[] = [];
     let wroteThisMovie = false;
@@ -532,13 +764,20 @@ export async function processVideo(
     currentDb = db;
     currentBatch = batch;
     currentFailures = { videoKey, offsets: new Set(retryOffsets) };
+    // Frames stored by an earlier run (segments span [start, end)), except ones to retry.
+    const coveredByEarlierRun = (file: string): boolean =>
+        resumeAfterOffset >= 0 &&
+        frameOffsetSeconds(file) < resumeAfterOffset &&
+        !retryOffsets.has(frameOffsetSeconds(file));
+    if (progress) {
+        progress.framesTotal = files.filter(
+            (file) => !coveredByEarlierRun(file),
+        ).length;
+    }
+    setStage('describing');
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        if (
-            resumeAfterOffset >= 0 &&
-            frameOffsetSeconds(file) < resumeAfterOffset &&
-            !retryOffsets.has(frameOffsetSeconds(file))
-        ) {
+        if (coveredByEarlierRun(file)) {
             // Covered by a segment stored by an earlier run (segments span [start, end)):
             // drop the freshly extracted copy and move on. Frames recorded as failed in an
             // earlier run are the exception — they are retried, not skipped.
@@ -569,6 +808,26 @@ export async function processVideo(
             movieContext,
         );
         currentFailures.offsets.delete(frameOffsetSeconds(file));
+        if (progress) {
+            progress.framesDone++;
+            if (outcome.kind === 'newDescription') {
+                progress.scenes++;
+            } else if (outcome.kind === 'nearDuplicate') {
+                progress.nearDuplicates++;
+            } else if (outcome.kind === 'skipped') {
+                progress.credits++;
+            } else {
+                progress.failed++;
+            }
+        }
+        if (outcome.kind === 'newDescription') {
+            pushRecent(activity.recentScenes, {
+                videoPath: videoKey,
+                offsetSeconds: outcome.offsetSeconds,
+                description: outcome.description,
+                at: new Date().toISOString(),
+            });
+        }
         if (outcome.kind === 'error') {
             errorFrames++;
             failedFrameOffsets.push(outcome.offsetSeconds);
@@ -617,6 +876,7 @@ export async function processVideo(
             }
         }
     }
+    setStage('saving');
     const tail = closeSegment();
     if (tail) {
         batch.push(tail);
@@ -646,6 +906,7 @@ export async function processVideo(
     // final flush succeeded). Credit/tail holes no longer block this — the old "last scene near
     // the end" heuristic could never be true when the tail is all skipped credits — but a run
     // that lost frames or scenes must not mark the movie done, or it would never be retried.
+    let outcome: MovieOutcome = 'incomplete';
     if (
         errorFrames === 0 &&
         flushFailures === 0 &&
@@ -656,12 +917,17 @@ export async function processVideo(
                 videoKey,
                 fileStat.size,
                 fileStat.mtimeMs,
+                durationSeconds,
             );
+            outcome = 'indexed';
         } catch (error) {
+            const message =
+                error instanceof Error ? error.message : String(error);
             console.error(
                 `  Failed to record completion for ${path.basename(videoKey)} — the video will be re-ingested next run:`,
-                error instanceof Error ? error.message : String(error),
+                message,
             );
+            recordError(videoKey, `Failed to record completion: ${message}`);
         }
     } else {
         console.warn(
@@ -684,4 +950,5 @@ export async function processVideo(
             );
         }
     }
+    return outcome;
 }

@@ -11,6 +11,8 @@ import {
     findVideoFiles,
     probeDurationSeconds,
     validCompletionMarker,
+    type IngestActivity,
+    type MovieProgress,
 } from './pipeline/ingest.js';
 import { normalizeVideoPath } from './pipeline/video-path.js';
 
@@ -29,6 +31,19 @@ export interface RuntimeStatus {
     lastPassSummary?: string;
     /** ISO timestamp of the next scheduled nightly pass, when scheduling is enabled. */
     nextPassAt?: string;
+    /** ISO timestamp the current/last pass started. */
+    passStartedAt?: string;
+    /** Movies the current/last pass has checked so far, by outcome. */
+    passStats?: {
+        alreadyIndexed: number;
+        indexed: number;
+        incomplete: number;
+        failed: number;
+    };
+    /** Live progress of the movie being indexed, null between movies. */
+    movie?: MovieProgress | null;
+    /** Recent scenes, finished movies and errors, newest first. */
+    activity?: IngestActivity;
 }
 
 export type VideoState = 'indexed' | 'partial' | 'not-started' | 'missing';
@@ -56,6 +71,8 @@ export interface StatusReport {
         notStarted: number;
         missing: number;
         scenes: number;
+        /** Failed frames waiting to be retried on the next pass. */
+        failedFrames: number;
     };
     videos: VideoStatus[];
 }
@@ -166,8 +183,10 @@ async function computeStatusReportUncached(
                 complete = false;
             }
         }
-        // Movies without a valid marker need a duration probe to decide indexed vs partial.
-        const duration = complete ? null : await probeDurationSeconds(file);
+        // Markers record the duration; older markers and movies without one need a probe.
+        const duration =
+            (complete ? marker?.durationSeconds : null) ??
+            (await probeDurationSeconds(file));
         complete =
             complete ||
             (duration != null && indexedThrough != null
@@ -197,6 +216,8 @@ async function computeStatusReportUncached(
         }
     }
 
+    const failedFrames = await db.countFailedFrames();
+
     // Same order the indexer walks the library (see findVideoFiles): newest year first, then by
     // name within a year; keys outside a `<year>` folder come last.
     const yearOf = (key: string): number => {
@@ -219,6 +240,7 @@ async function computeStatusReportUncached(
             notStarted: videos.filter((v) => v.state === 'not-started').length,
             missing: videos.filter((v) => v.state === 'missing').length,
             scenes: videos.reduce((sum, v) => sum + v.scenes, 0),
+            failedFrames,
         },
         videos,
     };

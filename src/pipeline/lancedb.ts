@@ -13,6 +13,8 @@ export interface CompletionMarker {
     fileSize: number;
     fileMtimeMs: number;
     markedAt: string;
+    /** ffprobe duration recorded when the movie finished, null when unknown. */
+    durationSeconds: number | null;
 }
 
 export class LanceDBClient {
@@ -100,7 +102,18 @@ export class LanceDBClient {
             file_size: 0,
             file_mtime_ms: 0,
             marked_at: '',
+            duration_seconds: 0,
         });
+        // Tables created before durations were recorded lack the column: add it in place so
+        // existing markers stay valid (their duration reads as unknown).
+        const statusFields = (await this.statusTable.schema()).fields.map(
+            (f) => f.name,
+        );
+        if (!statusFields.includes('duration_seconds')) {
+            await this.statusTable.addColumns([
+                { name: 'duration_seconds', valueSql: 'CAST(0 AS DOUBLE)' },
+            ]);
+        }
         // Table of frame offsets that failed during ingestion (e.g. an LM Studio outage), so a
         // later pass retries exactly those frames instead of resuming past them and leaving a
         // permanent hole in the movie.
@@ -111,14 +124,15 @@ export class LanceDBClient {
     }
 
     /**
-     * Reopen the status table so marker rows written by another process (e.g. the indexer while
-     * the server is answering searches) become visible.
+     * Reopen the status and failed-frame tables so rows written by another process (e.g. the
+     * indexer while the server is answering searches) become visible.
      */
     async refreshStatusTable(): Promise<void> {
         if (!this.connection) {
             throw new Error('LanceDB connection not initialized');
         }
         this.statusTable = await this.connection.openTable(STATUS_TABLE);
+        this.failedTable = await this.connection.openTable(FAILED_TABLE);
     }
 
     /**
@@ -292,7 +306,7 @@ export class LanceDBClient {
      * close to the end?" heuristic, which could never be true for videos whose credits/tail
      * frames are all skipped.
      */
-    async markVideoComplete(videoPath: string, fileSize: number, fileMtimeMs: number): Promise<void> {
+    async markVideoComplete(videoPath: string, fileSize: number, fileMtimeMs: number, durationSeconds: number | null = null): Promise<void> {
         if (!this.statusTable) {
             throw new Error('LanceDB status table not initialized');
         }
@@ -304,6 +318,8 @@ export class LanceDBClient {
                 file_size: fileSize,
                 file_mtime_ms: fileMtimeMs,
                 marked_at: new Date().toISOString(),
+                // 0 stands for unknown: an all-null column value cannot be typed on insert.
+                duration_seconds: durationSeconds ?? 0,
             }]);
     }
 
@@ -323,6 +339,7 @@ export class LanceDBClient {
             fileSize: Number(row.file_size),
             fileMtimeMs: Number(row.file_mtime_ms),
             markedAt: row.marked_at as string,
+            durationSeconds: Number(row.duration_seconds) > 0 ? Number(row.duration_seconds) : null,
         };
     }
 
@@ -360,6 +377,14 @@ export class LanceDBClient {
                 })),
             );
         }
+    }
+
+    /** Number of failed frames waiting to be retried, across all videos. */
+    async countFailedFrames(): Promise<number> {
+        if (!this.failedTable) {
+            throw new Error('LanceDB failed-frames table not initialized');
+        }
+        return this.failedTable.countRows();
     }
 
     /** Offsets (seconds into the movie) of frames that failed in the video's last run. */
