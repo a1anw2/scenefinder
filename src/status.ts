@@ -114,7 +114,9 @@ let inflight: Promise<StatusReport> | null = null;
 
 /**
  * Current state of the library vs the index. Results are cached for 30 s; concurrent callers
- * share one in-flight computation. The daemon overlays fresh runtime state on top at serve time.
+ * share one in-flight computation. Once a report exists, a stale one is returned at once while
+ * a fresh one is computed in the background, so only the very first request waits for the scan
+ * (several seconds on a large library). The daemon overlays fresh runtime state at serve time.
  */
 export async function computeStatusReport(
     db: LanceDBClient,
@@ -122,9 +124,21 @@ export async function computeStatusReport(
     if (cache && Date.now() - cache.at < CACHE_TTL_MS) {
         return cache.report;
     }
-    if (inflight) {
-        return inflight;
+    if (cache) {
+        if (!inflight) {
+            startRefresh(db).catch((err) =>
+                console.error(
+                    'Background status refresh failed:',
+                    err instanceof Error ? err.message : String(err),
+                ),
+            );
+        }
+        return cache.report;
     }
+    return inflight ?? startRefresh(db);
+}
+
+function startRefresh(db: LanceDBClient): Promise<StatusReport> {
     inflight = computeStatusReportUncached(db)
         .then((report) => {
             cache = { at: Date.now(), report };
@@ -149,6 +163,7 @@ async function computeStatusReportUncached(
     const indexed = new Map(
         (await db.listVideos()).map((v) => [v.videoPath, v]),
     );
+    const markers = await db.listCompletionMarkers();
 
     // On-disk scan (year-first ordering comes free from findVideoFiles).
     const diskFiles: string[] = libraryPath
@@ -175,7 +190,7 @@ async function computeStatusReportUncached(
         }
         // A valid completion marker is authoritative: unlike the duration heuristic it is not
         // fooled by credits/tail holes, and it saves an ffprobe per finished movie per refresh.
-        const marker = await db.getCompletionMarker(key);
+        const marker = markers.get(key);
         let complete = false;
         if (marker) {
             try {

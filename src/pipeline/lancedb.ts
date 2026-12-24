@@ -343,6 +343,24 @@ export class LanceDBClient {
         };
     }
 
+    /** Every completion marker, keyed by video key: one scan instead of a query per video. */
+    async listCompletionMarkers(): Promise<Map<string, CompletionMarker>> {
+        if (!this.statusTable) {
+            throw new Error('LanceDB status table not initialized');
+        }
+        const markers = new Map<string, CompletionMarker>();
+        for (const row of await this.statusTable.query().toArray()) {
+            markers.set(row.video_path as string, {
+                videoPath: row.video_path as string,
+                fileSize: Number(row.file_size),
+                fileMtimeMs: Number(row.file_mtime_ms),
+                markedAt: row.marked_at as string,
+                durationSeconds: Number(row.duration_seconds) > 0 ? Number(row.duration_seconds) : null,
+            });
+        }
+        return markers;
+    }
+
     /** Drop the completion marker for `videoPath` (e.g. when its rows are deleted). */
     async clearCompletionMarker(videoPath: string): Promise<void> {
         if (!this.statusTable) {
@@ -433,9 +451,14 @@ export class LanceDBClient {
         // the shared-connection search server (daemon) may be mid-query. cleanupOlderThan is kept
         // ~10 minutes in the past so versions younger than that — including the one an in-flight
         // search may be reading — retain their files; the next movie's compaction reclaims them.
-        return this.table.optimize({
-            cleanupOlderThan: new Date(Date.now() - 10 * 60_000),
-        });
+        const options = { cleanupOlderThan: new Date(Date.now() - 10 * 60_000) };
+        const result = await this.table.optimize(options);
+        // The marker and failed-frame tables gain a fragment per finished movie. Left alone they
+        // reached ~1,700 fragments and every lookup scanned them all (~350 ms each).
+        for (const small of [this.statusTable, this.failedTable]) {
+            await small?.optimize(options);
+        }
+        return result;
     }
 
     async videoIndexed(videoPath: string): Promise<boolean> {
