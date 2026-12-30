@@ -16,7 +16,8 @@
     "inspect": "tsx src/inspect.js",
     "compact": "tsx src/compact.ts",
     "server": "tsx src/server.ts",
-    "daemon": "tsx src/daemon.ts"
+    "daemon": "tsx src/daemon.ts",
+    "deploy": "./deploy/deploy.sh"
   },
   "dependencies": {
     "@huggingface/transformers": "4.3.2",

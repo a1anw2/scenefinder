@@ -236,6 +236,19 @@ loginctl enable-linger "$USER"     # start at boot without logging in
 journalctl --user -u scenefinder -f
 ```
 
+### Deploy an update
+
+On the server, in the service's checkout and as the service's user:
+
+```bash
+npm run deploy
+```
+
+This runs [deploy/deploy.sh](deploy/deploy.sh): `git pull --ff-only`, `npm install`,
+`npm run build`, restart the systemd user service, then wait for `/status.json` to answer. If the
+pull, install or build fails, the service is not restarted. Changes to
+`deploy/scenefinder.service` are not installed automatically; copy the file again if it changed.
+
 ### Status page
 
 ```bash
