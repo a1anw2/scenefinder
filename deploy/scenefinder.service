@@ -18,7 +18,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/scenefinder
 Environment=NODE_ENV=production
-ExecStart=/home/garage/.nvm/versions/node/v26.15.0/bin/node /opt/scenefinder/node_modules/tsx/dist/cli.mjs src/daemon.ts
+ExecStart=/home/youruser/.nvm/versions/node/v26.15.0/bin/node /opt/scenefinder/node_modules/tsx/dist/cli.mjs src/daemon.ts
 # SIGTERM makes the daemon flush pending scenes and failed frames, then release its lock.
 KillSignal=SIGTERM
 # Signal only the main process on stop. With the default (control-group), ffmpeg is killed at

@@ -1,8 +1,8 @@
 /**
  * HTTP entry point: serves the search_scene MCP tool at /mcp and cached/extracted frame images
  * at /image/:id. Auth (Authorization: Bearer / ?token=) is enforced only when
- * config.server.authToken is set — it's opt-in, not required. /status and /status.json are
- * always open: they show only library and indexing progress, not scenes or frames.
+ * config.server.authToken is set — it's opt-in, not required. /status and /status.json
+ * accept either form, since they show the movie list, recent scene descriptions and errors.
  *
  * Exports startServer(db) so the daemon (src/daemon.ts) can host the server in-process; when run
  * directly (`npm run server`) it starts a standalone server on its own LanceDBClient.
@@ -44,6 +44,13 @@ function isAuthorized(provided: string | undefined): boolean {
     return provided != null && tokensMatch(provided, config.server.authToken);
 }
 
+function bearerToken(req: http.IncomingMessage): string | undefined {
+    const authHeader = req.headers.authorization;
+    return authHeader?.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length)
+        : undefined;
+}
+
 async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
@@ -73,11 +80,7 @@ async function handleMcpPost(
     res: http.ServerResponse,
     db: LanceDBClient,
 ) {
-    const authHeader = req.headers.authorization;
-    const bearerToken = authHeader?.startsWith('Bearer ')
-        ? authHeader.slice('Bearer '.length)
-        : undefined;
-    if (!isAuthorized(bearerToken)) {
+    if (!isAuthorized(bearerToken(req))) {
         jsonRpcError(res, 401, -32001, 'Unauthorized');
         return;
     }
@@ -368,7 +371,7 @@ setInterval(refresh, 5000);
 </html>`;
 }
 
-/** Serves /status and /status.json. No auth: the report holds no scenes, frames or search access. */
+/** Serves /status and /status.json. The caller checks auth: the report includes scene descriptions. */
 async function handleStatusRequest(
     res: http.ServerResponse,
     db: LanceDBClient,
@@ -451,6 +454,12 @@ export async function startServer(
 
         if (url.pathname === '/status' || url.pathname === '/status.json') {
             if (req.method === 'GET') {
+                // Browsers can't set a header on a plain page load, so ?token= works too.
+                const token = bearerToken(req) ?? url.searchParams.get('token');
+                if (!isAuthorized(token ?? undefined)) {
+                    res.writeHead(401).end('Unauthorized');
+                    return;
+                }
                 void handleStatusRequest(
                     res,
                     db,

@@ -109,8 +109,8 @@ cp config-sample.json config.json
 | `ingest.completionToleranceSeconds` | How close the last indexed scene must be to the movie's end for it to count as fully indexed (default 300; smaller = less slack for skipped end credits, larger = resumes sooner) |
 | `ingest.extractAhead` | How many movies ffmpeg may extract ahead of the one being described (default 2). Frames are described while ffmpeg is still extracting them, and the next movies are extracted in the background so the vision model never waits between movies. Each extracted movie uses roughly 50 MB in `ffmpeg.outputDir` |
 | `server.host` / `server.port` | Bind address/port for the MCP + image server (default `0.0.0.0:19720`) |
-| `server.publicUrl` | Base URL clients can actually reach (e.g. `http://kismet.tailf84130.ts.net:19720`) — embedded in `image_url`s returned by the `search_scene` tool |
-| `server.authToken` | Shared secret for `/mcp` and `/image`. Leave empty to run without auth |
+| `server.publicUrl` | Base URL clients can actually reach (e.g. `http://your-server.example.ts.net:19720`) — embedded in `image_url`s returned by the `search_scene` tool |
+| `server.authToken` | Shared secret for `/mcp`, `/image` and `/status`. Leave empty to run without auth |
 | `cache.dir` / `cache.maxAgeHours` | Where extracted frames are cached, and how long before they're evicted |
 | `embedding.cacheDir` | Where the HuggingFace embedding model is downloaded to |
 | `scheduler.enabled` | Nightly indexing on/off for the daemon (`npm run daemon`) |
@@ -270,9 +270,10 @@ for videos indexed before markers existed, when its last scene is within
 is "partial" and will be resumed. `missing` means rows exist but the file is no longer at its
 library path (pruned, renamed, or moved — see `npm run manage check`).
 
-The same data as JSON lives at `/status.json` (used by the page itself). Both are open even when
-`server.authToken` is set: they show library and indexing progress (including file paths), but no
-scenes, frames or search. Disk/index data is cached for 30 s; the daemon runtime state is always fresh. The
+The same data as JSON lives at `/status.json` (used by the page itself). When `server.authToken` is
+set, both require it: they show the movie list, recent scene descriptions and errors. Open
+`/status?token=<token>` in a browser, or send an `Authorization: Bearer <token>` header.
+Disk/index data is cached for 30 s; the daemon runtime state is always fresh. The
 standalone server (`npm run server`) serves the page too, without the runtime section.
 
 ### Standalone server
@@ -287,14 +288,13 @@ happens elsewhere or via the CLIs.
 This binds `server.host:server.port` (default `0.0.0.0:19720`). Set `server.publicUrl` in
 `config.json` to a host/port your MCP client can actually reach — `0.0.0.0` isn't a valid
 client-facing address, so this is used to build the `image_url` in tool results (e.g.
-`http://kismet.tailf84130.ts.net:19720`).
+`http://your-server.example.ts.net:19720`).
 
-If `server.authToken` is set, both endpoints require it:
+If `server.authToken` is set, these endpoints require it:
 - `/mcp` — `Authorization: Bearer <token>` header
 - `/image/:id` — `?token=<token>` query parameter (so the URL is self-contained for whatever
   fetches it)
-
-`/status` and `/status.json` never require the token.
+- `/status` and `/status.json` — either form; in a browser, open `/status?token=<token>`
 
 Leaving `server.authToken` empty runs the server with no auth. Since it binds `0.0.0.0` by
 default and can serve files from your media library, only do this on a trusted network.
@@ -305,7 +305,7 @@ Point any Streamable HTTP–capable MCP client at `http://<server.publicUrl>/mcp
 add it via the CLI:
 
 ```bash
-claude mcp add --transport http scenefinder http://kismet.tailf84130.ts.net:19720/mcp \
+claude mcp add --transport http scenefinder http://your-server.example.ts.net:19720/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
@@ -316,7 +316,7 @@ or drop it directly into `.mcp.json`:
   "mcpServers": {
     "scenefinder": {
       "type": "http",
-      "url": "http://kismet.tailf84130.ts.net:19720/mcp",
+      "url": "http://your-server.example.ts.net:19720/mcp",
       "headers": {
         "Authorization": "Bearer <token>"
       }

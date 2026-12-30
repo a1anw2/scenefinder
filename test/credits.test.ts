@@ -24,7 +24,7 @@ test('genuine credit replies stay credits', () => {
     }
 });
 
-// Phrasings seen in garage's journal, where the model used the marker to say "not credits".
+// Phrasings seen in the daemon's journal, where the model used the marker to say "not credits".
 test('negated markers are scenes, with the denial stripped', () => {
     const scene =
         'In a bright art gallery, a curly-haired woman studies a canvas.';

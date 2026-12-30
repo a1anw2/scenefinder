@@ -68,9 +68,10 @@ export interface AppConfig {
         host: string; // bind address, e.g. '0.0.0.0'
         port: number;
         // Base URL clients can actually reach (0.0.0.0 isn't a valid client-facing address), embedded
-        // in image_url values returned by the search_scene MCP tool, e.g. 'http://kismet.lan:19720'.
+        // in image_url values returned by the search_scene MCP tool, e.g. 'http://your-server:19720'.
         publicUrl: string;
-        // Shared secret required on /mcp (Authorization: Bearer) and /image (?token=) requests.
+        // Shared secret required on /mcp (Authorization: Bearer) and /image (?token=) requests;
+        // /status and /status.json accept either.
         // Empty disables auth entirely — auth is opt-in, not required.
         authToken: string;
     };

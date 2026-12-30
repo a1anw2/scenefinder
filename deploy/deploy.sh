@@ -36,17 +36,23 @@ check_unit() {
 
 # Type=simple units count as started as soon as the process exists, so wait until it answers.
 wait_until_healthy() {
-  local url deadline
+  local url token deadline
   url="$(node --input-type=module -e '
     const { config } = await import("./dist/config/index.js");
     const { host, port } = config.server;
     const local = ["0.0.0.0", "::", ""].includes(host) ? "127.0.0.1" : host;
     console.log(`http://${local.includes(":") ? `[${local}]` : local}:${port}/status.json`);
   ')"
+  token="$(node --input-type=module -e '
+    const { config } = await import("./dist/config/index.js");
+    console.log(config.server.authToken);
+  ')"
   info "waiting for ${url}"
   deadline=$((SECONDS + HEALTH_TIMEOUT))
   while ((SECONDS < deadline)); do
-    if curl -fsS --max-time 10 -o /dev/null "${url}" 2>/dev/null &&
+    # The header comes from a file descriptor so the token never shows up in the process list.
+    if curl -fsS --max-time 10 -o /dev/null \
+      -H @<(printf 'Authorization: Bearer %s\n' "${token}") "${url}" 2>/dev/null &&
       systemctl --user is-active --quiet "${UNIT}"; then
       return 0
     fi
