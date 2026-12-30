@@ -28,13 +28,13 @@ export async function readCachedFrame(id: string): Promise<Buffer | null> {
  * assumes a cache miss and unconditionally extracts. Concurrent calls for the same id share a
  * single in-flight extraction instead of each spawning ffmpeg.
  */
-export async function extractAndCacheFrame(id: string, videoKey: string, offsetSeconds: number): Promise<Buffer> {
+export async function extractAndCacheFrame(id: string, videoKey: string, offsetSeconds: number, exact = false): Promise<Buffer> {
     const existing = inflight.get(id);
     if (existing) {
         return existing;
     }
     const extraction = (async () => {
-        const frame = await extractFrameForScene(videoKey, offsetSeconds);
+        const frame = await extractFrameForScene(videoKey, offsetSeconds, { exact });
         await fs.mkdir(config.cache.dir, { recursive: true });
         await fs.writeFile(cachePathFor(id), frame);
         return frame;

@@ -8,6 +8,8 @@ import { resolveVideoPath } from './video-path.js';
 export interface FrameExtractionOptions {
     /** ffmpeg -q:v JPEG quality: 2 (best) – 31 (worst). Default 2. */
     quality?: number;
+    /** The frame at exactly offsetSeconds, instead of the one the indexer picked for that slot. */
+    exact?: boolean;
 }
 
 /**
@@ -20,6 +22,9 @@ export async function extractFrame(videoPath: string, offsetSeconds: number, opt
         throw new Error(`offsetSeconds must be >= 0, got ${offsetSeconds}`);
     }
     const quality = options.quality ?? 2;
+    if (options.exact) {
+        return runFfmpeg(exactFrameArgs(videoPath, offsetSeconds, quality));
+    }
     const { captureInterval: interval, keyframesOnly } = config.ffmpeg;
     try {
         return await runFfmpeg(indexedFrameArgs(videoPath, offsetSeconds, quality, { interval, keyframesOnly }));

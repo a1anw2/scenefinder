@@ -1,6 +1,6 @@
 {
   "name": "scenefinder",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Movie scene capture and vectorization pipeline",
   "type": "module",
   "main": "dist/index.js",
@@ -12,6 +12,7 @@
     "lint": "prettier --check \"src/**/*.ts\"",
     "format": "prettier --write \"src/**/*.ts\"",
     "search": "tsx src/search.ts",
+    "subtitles": "tsx src/subtitles-cli.ts",
     "manage": "tsx src/manage.ts",
     "inspect": "tsx src/inspect.js",
     "compact": "tsx src/compact.ts",

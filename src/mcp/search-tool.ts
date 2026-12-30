@@ -6,7 +6,7 @@ import type { LanceDBClient } from '../pipeline/lancedb.js';
 import { generateEmbedding } from '../pipeline/embedding.js';
 import { formatTime } from '../utils/index.js';
 
-function buildImageUrl(id: string): string {
+export function buildImageUrl(id: string): string {
     const url = new URL(`/image/${id}`, config.server.publicUrl);
     if (config.server.authToken) {
         url.searchParams.set('token', config.server.authToken);
@@ -94,7 +94,7 @@ export function registerSearchTool(server: McpServer, db: LanceDBClient) {
         'search_scene',
         {
             description:
-                'Search indexed movie scenes by natural language description, with paging. Each result is a scene segment with a time range (start_seconds/end_seconds); offset_seconds/timestamp is the representative frame to seek to. Optionally restrict to one movie with `video` (substring-matched against indexed titles, e.g. "Apollo 13").',
+                'Search indexed movie scenes by what is seen on screen, in natural language, with paging. For spoken lines or quotes use search_dialogue when it is available. Each result is a scene segment with a time range (start_seconds/end_seconds); offset_seconds/timestamp is the representative frame to seek to. Optionally restrict to one movie with `video` (substring-matched against indexed titles, e.g. "Apollo 13").',
             inputSchema: {
                 query: z.string().describe('Natural language description of the scene to search for'),
                 limit: z.number().int().min(1).max(50).default(5).describe('Number of results to return'),

@@ -25,6 +25,8 @@ import {
     hasWrittenScenes,
 } from './pipeline/ingest.js';
 import { startServer, type ServerHandle } from './server.js';
+import { DialogueStore } from './subtitles/dialogue-store.js';
+import { startSubtitlePass } from './subtitles/daemon-job.js';
 import { resolveLibraryPath, type RuntimeStatus } from './status.js';
 
 /** The pipeline's two sides as runtime status fields. */
@@ -126,10 +128,29 @@ async function main() {
     const db = new LanceDBClient();
     await db.init();
     const processor = new ImageProcessor();
+    const dialogue = config.subtitles.enabled
+        ? await DialogueStore.open(db.getDbPath(), config.embedding.dimensions)
+        : null;
+    const subtitleStop = new AbortController();
+    let subtitlePass: Promise<void> = Promise.resolve();
+    // Its own job: it needs neither the vision model nor unfinished scenes, and must not wait days
+    // for a scene backlog.
+    const runSubtitles = () => {
+        if (dialogue && libraryPath) {
+            const pass = startSubtitlePass(
+                dialogue,
+                libraryPath,
+                subtitleStop.signal,
+            );
+            // An earlier pass may still be running (the new one then ends at once): wait for both.
+            subtitlePass = Promise.all([subtitlePass, pass]).then(() => {});
+        }
+    };
 
     // Live state surfaced by the /status page; mutated by runIndexingPass/scheduler below.
     const runtime: RuntimeStatus = { passRunning: false };
     const handle: ServerHandle = await startServer(db, {
+        dialogue,
         getRuntime: () => ({
             ...runtime,
             passStats: runtime.passStats ? { ...runtime.passStats } : undefined,
@@ -259,6 +280,7 @@ async function main() {
         const delay = msUntilNextRun(timeMinutes);
         runtime.nextPassAt = new Date(Date.now() + delay).toISOString();
         timer = setTimeout(() => {
+            runSubtitles();
             void runIndexingPass('nightly').then(scheduleNextPass);
         }, delay);
         timer.unref();
@@ -268,6 +290,7 @@ async function main() {
     };
 
     if (config.scheduler.indexOnStartup) {
+        runSubtitles();
         void runIndexingPass('startup');
     }
     scheduleNextPass();
@@ -278,6 +301,7 @@ async function main() {
         }
         shuttingDown = true;
         console.log(`\nReceived ${signal} — shutting down...`);
+        subtitleStop.abort();
         if (timer) {
             clearTimeout(timer);
         }
@@ -290,6 +314,7 @@ async function main() {
                     error instanceof Error ? error.message : String(error),
                 );
             }
+            await subtitlePass;
             await handle.close();
             await releaseLock();
             process.exit(0);

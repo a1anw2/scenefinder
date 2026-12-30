@@ -16,6 +16,8 @@ import {
     type MovieProgress,
 } from './pipeline/ingest.js';
 import { normalizeVideoPath } from './pipeline/video-path.js';
+import type { DialogueCounts } from './subtitles/dialogue-store.js';
+import type { PassProgress } from './subtitles/pass.js';
 
 export interface RuntimeStatus {
     /** True while an indexing pass (startup or nightly) is processing videos. */
@@ -85,6 +87,8 @@ export interface StatusReport {
 export interface StatusSnapshot extends StatusReport {
     /** Live daemon state, null when hosted standalone (npm run server). */
     runtime: RuntimeStatus | null;
+    /** Dialogue index state, null when subtitles are disabled. */
+    subtitles: (DialogueCounts & { progress: PassProgress }) | null;
 }
 
 /** Library directory the daemon/status scan walks: scheduler.libraryPath, else <media.root>/_movies. */

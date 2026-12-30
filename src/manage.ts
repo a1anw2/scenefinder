@@ -18,6 +18,8 @@ import { ImageProcessor } from './pipeline/image-processor.js';
 import { lmStudioClient } from './pipeline/lm-studio.js';
 import { resolveVideoPath } from './pipeline/video-path.js';
 import { processVideo, flushPending, hasWrittenScenes } from './pipeline/ingest.js';
+import { DialogueStore } from './subtitles/dialogue-store.js';
+import { savedSubtitlePath } from './subtitles/index-movie.js';
 import { formatTime } from './utils/index.js';
 import { uncoveredOffsets } from './pipeline/gaps.js';
 
@@ -118,12 +120,20 @@ async function cmdCheck(db: LanceDBClient) {
     }
 }
 
+/** Reindex keeps dialogue: it comes from the subtitles, not from the scenes being rebuilt. */
+async function removeDialogue(db: LanceDBClient, videoKey: string) {
+    const store = await DialogueStore.open(db.getDbPath(), config.embedding.dimensions);
+    await store.removeMovie(videoKey);
+    await fs.rm(savedSubtitlePath(videoKey), { force: true });
+}
+
 async function cmdRemove(db: LanceDBClient, needle: string) {
     const matches = await matchVideos(db, needle);
     const target = matches[0];
     printVideoSummary(target);
     const deleted = await db.deleteVideo(target.videoPath);
     console.log(`Deleted ${deleted} row(s) for ${target.videoPath}.`);
+    await removeDialogue(db, target.videoPath);
     try {
         await db.optimize();
     }

@@ -111,6 +111,9 @@ cp config-sample.json config.json
 | `server.host` / `server.port` | Bind address/port for the MCP + image server (default `0.0.0.0:19720`) |
 | `server.publicUrl` | Base URL clients can actually reach (e.g. `http://your-server.example.ts.net:19720`) — embedded in `image_url`s returned by the `search_scene` tool |
 | `server.authToken` | Shared secret for `/mcp`, `/image` and `/status`. Leave empty to run without auth |
+| `subtitles.enabled` | Daemon indexes subtitles, and the server offers `search_dialogue` (default false) |
+| `subtitles.subsource.apiKey` | SubSource API key. Empty: only subtitles already on disk are indexed |
+| `subtitles.dir` / `subtitles.retryDays` | Where fetched subtitles are kept (default `./data/subtitles`) / days before a movie without subtitles is looked up again (default 30) |
 | `cache.dir` / `cache.maxAgeHours` | Where extracted frames are cached, and how long before they're evicted |
 | `embedding.cacheDir` | Where the HuggingFace embedding model is downloaded to |
 | `scheduler.enabled` | Nightly indexing on/off for the daemon (`npm run daemon`) |
@@ -178,6 +181,37 @@ Results are deduplicated twice over: near-duplicate frames never become separate
 the segment built at ingest), and any remaining hits from the same video that start within
 `search.dedupWindowSeconds` (default 40) of a better-ranked hit collapse at query time. The CLI
 notes when hits were collapsed.
+
+### Search dialogue
+
+With subtitles indexed, movies can also be searched by what is said:
+
+```bash
+npm run search -- --dialogue "failure is not an option"
+```
+
+Exact quotes come first, then lines that share words or meaning.
+
+Subtitles come from a `.srt` beside the movie, then an English text track inside the file, then
+[SubSource](https://subsource.net) (free account; create an API key in its dashboard and set
+`subtitles.subsource.apiKey`). A movie found in none of them is skipped and looked up again after
+`subtitles.retryDays`. Fetched subtitles are kept in `subtitles.dir`, so re-indexing never downloads
+them again.
+
+```bash
+npm run subtitles -- backfill --dry-run     # count where subtitles would come from
+npm run subtitles -- backfill --limit 20    # try 20 movies
+npm run subtitles -- backfill               # the whole library; safe to stop and run again
+npm run subtitles -- backfill --video "apollo 13"   # look again for one movie
+npm run subtitles -- status                 # movies without subtitles, and why
+npm run subtitles -- import "apollo 13" file.srt    # use a file of your own
+```
+
+Set `subtitles.enabled` to `true` to have the daemon run the same pass at startup and every night,
+and to offer the `search_dialogue` MCP tool. SubSource is limited to 7,200 requests a day, about
+2,400 movies at three requests each; a pass that hits the limit continues at the next one.
+Subtitles from SubSource or a `.srt` file may have been made for another release of the movie, so
+their timing is reported as `unverified`. Extracting an embedded track reads the whole movie file.
 
 ### Manage the index
 
@@ -353,12 +387,17 @@ the scene query.
 src/
   index.ts           # Indexing CLI entry point
   search.ts          # Search CLI entry point
+  subtitles-cli.ts   # Subtitle CLI (backfill/status/import)
+  image-route.ts     # /image/:id handler
+  status-page.ts     # /status HTML
   manage.ts          # Index lifecycle CLI (list/check/remove/reindex)
   server.ts          # MCP + image server (startServer; standalone via direct run)
   daemon.ts          # Bundled daemon: server + nightly indexing in one process
   config/index.ts    # Configuration interface + defaults
   mcp/
     search-tool.ts   # search_scene, search_movies, list_indexed_movies MCP tools
+    dialogue-tool.ts # search_dialogue MCP tool
+  subtitles/         # Find, parse, chunk, store and search subtitles; pass.ts is the backfill
   pipeline/
     ingest.ts        # Frame extraction + describe + embed orchestration (shared by index/manage)
     embedding.ts     # Embedding generation (HuggingFace Transformers)

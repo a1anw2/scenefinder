@@ -693,7 +693,7 @@ async function processFrame(
  * must map to bare 'ffprobe' as well: path.join(dirname('ffmpeg'), 'ffprobe') yields './ffprobe',
  * which is never found unless the current directory happens to contain it.
  */
-function resolveFfprobePath(): string {
+export function resolveFfprobePath(): string {
     const dir = path.dirname(config.ffmpeg.path);
     if (dir === '.' || dir === '') {
         return 'ffprobe';

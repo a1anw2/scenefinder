@@ -79,6 +79,18 @@ export interface AppConfig {
         dir: string; // extracted frame cache, keyed by LanceDB row id
         maxAgeHours: number;
     };
+    subtitles: {
+        // Whether the daemon fetches and indexes subtitles, and the server offers search_dialogue.
+        enabled: boolean;
+        // Where fetched subtitles are kept, so re-indexing never downloads them again.
+        dir: string;
+        // Days before a movie that had no subtitles is looked up again.
+        retryDays: number;
+        // Lock file that keeps the daemon and `npm run subtitles` from running a pass together.
+        lockFile: string;
+        // Empty apiKey: only subtitles already on disk are indexed.
+        subsource: { apiKey: string };
+    };
     scheduler: {
         // Nightly indexing scheduler used by the daemon (`npm run daemon`).
         enabled: boolean;
@@ -144,6 +156,13 @@ const defaults: AppConfig = {
     cache: {
         dir: './cache/frames',
         maxAgeHours: 24,
+    },
+    subtitles: {
+        enabled: false,
+        dir: './data/subtitles',
+        retryDays: 30,
+        lockFile: './scenefinder-subtitles.pid',
+        subsource: { apiKey: '' },
     },
     scheduler: {
         enabled: true,

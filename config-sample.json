@@ -46,6 +46,14 @@
     "completionToleranceSeconds": 300,
     "extractAhead": 2
   },
+  "subtitles": {
+    "enabled": false,
+    "dir": "./data/subtitles",
+    "retryDays": 30,
+    "subsource": {
+      "apiKey": ""
+    }
+  },
   "scheduler": {
     "enabled": true,
     "time": "03:00",

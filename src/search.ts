@@ -5,6 +5,9 @@ import { config } from './config/index.js';
 import { LanceDBClient } from './pipeline/lancedb.js';
 import { generateEmbedding } from './pipeline/embedding.js';
 import { extractFrameForScene } from './pipeline/frame-extractor.js';
+import { bestCue } from './subtitles/dialogue-search.js';
+import { DialogueStore } from './subtitles/dialogue-store.js';
+import type { Cue } from './subtitles/parse.js';
 import { formatTime } from './utils/index.js';
 
 function printUsage() {
@@ -14,6 +17,7 @@ function printUsage() {
     console.log('');
     console.log('Options:');
     console.log('  --limit <n>          Number of results to return (default: 5)');
+    console.log('  --dialogue           Search what is said instead of what is seen');
     console.log('  --save-frames <dir>  Extract and save a JPEG frame per result into <dir>');
     console.log('');
     console.log('Example:');
@@ -26,10 +30,14 @@ async function main() {
         printUsage();
         process.exit(args.length === 0 ? 1 : 0);
     }
-    const { query, limit, saveFramesDir } = parseArgs(args);
+    const { query, limit, saveFramesDir, dialogue } = parseArgs(args);
     if (!query) {
         printUsage();
         process.exit(1);
+    }
+    if (dialogue) {
+        await printDialogue(query, limit);
+        return;
     }
     let db: LanceDBClient;
     try {
@@ -67,11 +75,13 @@ interface ParsedArgs {
     query: string;
     limit: number;
     saveFramesDir: string | null;
+    dialogue: boolean;
 }
 
 function parseArgs(args: string[]): ParsedArgs {
     let limit = 5;
     let saveFramesDir: string | null = null;
+    let dialogue = false;
     const queryParts: string[] = [];
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--limit' && i + 1 < args.length) {
@@ -82,6 +92,9 @@ function parseArgs(args: string[]): ParsedArgs {
             }
             i++;
         }
+        else if (args[i] === '--dialogue') {
+            dialogue = true;
+        }
         else if (args[i] === '--save-frames' && i + 1 < args.length) {
             saveFramesDir = args[i + 1];
             i++;
@@ -90,7 +103,23 @@ function parseArgs(args: string[]): ParsedArgs {
             queryParts.push(args[i]);
         }
     }
-    return { query: queryParts.join(' '), limit, saveFramesDir };
+    return { query: queryParts.join(' '), limit, saveFramesDir, dialogue };
+}
+
+async function printDialogue(query: string, limit: number) {
+    const store = await DialogueStore.open(new LanceDBClient().getDbPath(), config.embedding.dimensions);
+    const { hits } = await store.search(query, await generateEmbedding(query, config), limit, 0);
+    if (hits.length === 0) {
+        console.log('No results found.');
+        return;
+    }
+    for (const { row, exact } of hits) {
+        const cues = JSON.parse(row.cues_json) as Cue[];
+        console.log(`File:  ${row.video_path}`);
+        console.log(`Time:  ${formatTime(cues[bestCue(cues, query)].startSeconds)}${exact ? '  (exact quote)' : ''}`);
+        console.log(`Text:  ${row.text}`);
+        console.log('─'.repeat(80));
+    }
 }
 
 function printResult(result: Record<string, unknown>) {
