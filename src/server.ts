@@ -2,7 +2,7 @@
  * HTTP entry point: serves the search_scene MCP tool at /mcp and cached/extracted frame images
  * at /image/:id. Auth (Authorization: Bearer / ?token=) is enforced only when
  * config.server.authToken is set — it's opt-in, not required. /status and /status.json
- * accept either form, since they show the movie list, recent scene descriptions and errors.
+ * are always open: the server is reachable only over a private network (Tailscale).
  *
  * Exports startServer(db) so the daemon (src/daemon.ts) can host the server in-process; when run
  * directly (`npm run server`) it starts a standalone server on its own LanceDBClient.
@@ -143,7 +143,7 @@ export interface ServerOptions {
     dialogue?: DialogueStore | null;
 }
 
-/** Serves /status and /status.json. The caller checks auth: the report includes scene descriptions. */
+/** Serves /status and /status.json, without auth. */
 async function handleStatusRequest(
     res: http.ServerResponse,
     db: LanceDBClient,
@@ -240,12 +240,6 @@ export async function startServer(
 
         if (url.pathname === '/status' || url.pathname === '/status.json') {
             if (req.method === 'GET') {
-                // Browsers can't set a header on a plain page load, so ?token= works too.
-                const token = bearerToken(req) ?? url.searchParams.get('token');
-                if (!isAuthorized(token ?? undefined)) {
-                    res.writeHead(401).end('Unauthorized');
-                    return;
-                }
                 void handleStatusRequest(
                     res,
                     db,

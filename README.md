@@ -110,7 +110,7 @@ cp config-sample.json config.json
 | `ingest.extractAhead` | How many movies ffmpeg may extract ahead of the one being described (default 2). Frames are described while ffmpeg is still extracting them, and the next movies are extracted in the background so the vision model never waits between movies. Each extracted movie uses roughly 50 MB in `ffmpeg.outputDir` |
 | `server.host` / `server.port` | Bind address/port for the MCP + image server (default `0.0.0.0:19720`) |
 | `server.publicUrl` | Base URL clients can actually reach (e.g. `http://your-server.example.ts.net:19720`) — embedded in `image_url`s returned by the `search_scene` tool |
-| `server.authToken` | Shared secret for `/mcp`, `/image` and `/status`. Leave empty to run without auth |
+| `server.authToken` | Shared secret for `/mcp` and `/image`; `/status` is always open. Leave empty to run without auth |
 | `subtitles.enabled` | Daemon indexes subtitles, and the server offers `search_dialogue` (default false) |
 | `subtitles.subsource.apiKey` | SubSource API key. Empty: only subtitles already on disk are indexed |
 | `subtitles.dir` / `subtitles.retryDays` | Where fetched subtitles are kept (default `./data/subtitles`) / days before a movie without subtitles is looked up again (default 30) |
@@ -304,9 +304,9 @@ for videos indexed before markers existed, when its last scene is within
 is "partial" and will be resumed. `missing` means rows exist but the file is no longer at its
 library path (pruned, renamed, or moved — see `npm run manage check`).
 
-The same data as JSON lives at `/status.json` (used by the page itself). When `server.authToken` is
-set, both require it: they show the movie list, recent scene descriptions and errors. Open
-`/status?token=<token>` in a browser, or send an `Authorization: Bearer <token>` header.
+The same data as JSON lives at `/status.json` (used by the page itself). Neither needs
+`server.authToken`, and they show the movie list, recent scene descriptions and errors, so keep the
+server on a private network such as Tailscale.
 Disk/index data is cached for 30 s; the daemon runtime state is always fresh. The
 standalone server (`npm run server`) serves the page too, without the runtime section.
 
@@ -328,7 +328,6 @@ If `server.authToken` is set, these endpoints require it:
 - `/mcp` — `Authorization: Bearer <token>` header
 - `/image/:id` — `?token=<token>` query parameter (so the URL is self-contained for whatever
   fetches it)
-- `/status` and `/status.json` — either form; in a browser, open `/status?token=<token>`
 
 Leaving `server.authToken` empty runs the server with no auth. Since it binds `0.0.0.0` by
 default and can serve files from your media library, only do this on a trusted network.
