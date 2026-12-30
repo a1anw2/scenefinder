@@ -100,7 +100,7 @@ cp config-sample.json config.json
 | `media.root` | Mount root that stored `_movies/<year>/<name>` video keys are resolved against to find files for FFmpeg (required for frame extraction/search) |
 | `ffmpeg.path` | Path to the FFmpeg binary |
 | `ffmpeg.captureInterval` | Seconds between extracted frames (lower = more detail, slower) |
-| `ffmpeg.keyframesOnly` | Decode only keyframes when indexing (default true). Each frame is the keyframe at or before its slot, usually a few seconds early, and extraction uses about 1/40 of the CPU of a full decode |
+| `ffmpeg.keyframesOnly` | Decode only keyframes when indexing (default true). Each frame is the last keyframe before the middle of its interval, so up to half an interval after its timestamp, and extraction uses about 1/40 of the CPU of a full decode |
 | `ffmpeg.outputDir` | Where extracted frames are written during indexing |
 | `lancedb.path` | Path to the LanceDB vector database file |
 | `lancedb.batchSize` | Scenes per batched LanceDB write |
@@ -318,8 +318,9 @@ Once connected, calling `search_scene` (args: `query`, optional `limit`/`offset`
 each match's `video_path`, scene segment times (`start_seconds`/`end_seconds`, plus a `time_range`
 string when the segment spans more than one frame), a representative `timestamp`/`offset_seconds`
 to seek to, `description`, and an `image_url` — fetching that URL
-returns the JPEG frame, extracting it via FFmpeg on first request and serving the cached copy
-afterward.
+returns the JPEG frame the description was written from (picked with the same FFmpeg sampling as
+indexing, so up to half a `captureInterval` after `offset_seconds`), extracting it on first request
+and serving the cached copy afterward.
 
 The optional `video` argument restricts the search to one movie. It is matched case-insensitively
 as a substring of the indexed video path, so `"apollo 13"` finds
@@ -350,6 +351,7 @@ src/
     embedding.ts     # Embedding generation (HuggingFace Transformers)
     image-processor.ts # Frame extraction helpers (indexing pipeline)
     frame-extractor.ts # On-demand single-frame extraction (search/server)
+    frame-sampling.ts # Which frame stands for a timestamp (shared by indexing and /image)
     frame-cache.ts   # On-disk frame cache + eviction sweep
     lancedb.ts       # LanceDB vector store client
     lm-studio.ts     # LM Studio vision API client

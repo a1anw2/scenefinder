@@ -14,6 +14,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import sharp from 'sharp';
 import { config } from '../config/index.js';
+import { keyframeArgs, samplingFilter } from './frame-sampling.js';
 import { ImageProcessor, resizeFrame } from './image-processor.js';
 import { lmStudioClient, isCreditsDescription } from './lm-studio.js';
 import { LanceDBClient, type CompletionMarker } from './lancedb.js';
@@ -460,12 +461,6 @@ async function runExtraction(movie: QueuedMovie): Promise<void> {
     const interval = config.ffmpeg.captureInterval;
     const startSeconds = frameNumberOffset(movie.startNumber);
     const seekArgs = startSeconds > 0 ? ['-ss', String(startSeconds)] : [];
-    // Decode keyframes only: the fps filter then fills each interval slot with the latest
-    // keyframe, so frame n still sits at (n - 1) * captureInterval, give or take the keyframe
-    // spacing. Far cheaper than decoding every frame only to keep one in hundreds.
-    const keyframeArgs = config.ffmpeg.keyframesOnly
-        ? ['-skip_frame', 'nokey']
-        : [];
     const numberArgs =
         movie.startNumber > 1
             ? ['-start_number', String(movie.startNumber)]
@@ -477,13 +472,17 @@ async function runExtraction(movie: QueuedMovie): Promise<void> {
     try {
         await fs.rm(movie.dir, { recursive: true, force: true });
         await fs.mkdir(movie.dir, { recursive: true });
+        // Decode keyframes only: the fps filter then fills each interval slot with the latest
+        // keyframe, so frame n still sits at (n - 1) * captureInterval, give or take half an
+        // interval. Far cheaper than decoding every frame only to keep one in hundreds.
+        // extractFrame uses the same arguments to show the same frame again.
         const ffmpeg = spawn(config.ffmpeg.path, [
-            ...keyframeArgs,
+            ...keyframeArgs(config.ffmpeg.keyframesOnly),
             ...seekArgs,
             '-i',
             movie.videoPath,
             '-vf',
-            `fps=1/${interval}`,
+            samplingFilter(interval),
             ...numberArgs,
             path.join(movie.dir, 'frame_%04d.jpg'),
         ]);

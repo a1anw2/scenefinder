@@ -1,7 +1,8 @@
-/** Extract a single JPEG frame from a video at a given time offset via ffmpeg. */
+/** Extract the JPEG frame the indexer described for a given time offset, via ffmpeg. */
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import { config } from '../config/index.js';
+import { exactFrameArgs, indexedFrameArgs } from './frame-sampling.js';
 import { resolveVideoPath } from './video-path.js';
 
 export interface FrameExtractionOptions {
@@ -10,47 +11,46 @@ export interface FrameExtractionOptions {
 }
 
 /**
- * Extract the frame at offsetSeconds from videoPath and return it as an in-memory JPEG buffer
- * (no temp files), so callers — CLI, and soon an MCP server — can decide whether to write it to
- * disk or stream it straight back. Uses input-side seeking (-ss before -i) for speed; this is
- * imprecise to the nearest keyframe, which is fine at the scene granularity this app searches at.
+ * Extract the frame the indexer picked for offsetSeconds and return it as an in-memory JPEG buffer
+ * (no temp files). That frame is not the one at exactly offsetSeconds (see frame-sampling.ts). At
+ * the very end of a video the sampling may yield nothing; the exact frame is returned then.
  */
 export async function extractFrame(videoPath: string, offsetSeconds: number, options: FrameExtractionOptions = {}): Promise<Buffer> {
     if (offsetSeconds < 0) {
         throw new Error(`offsetSeconds must be >= 0, got ${offsetSeconds}`);
     }
     const quality = options.quality ?? 2;
-    const ffmpeg = spawn(config.ffmpeg.path, [
-        '-ss', String(offsetSeconds),
-        '-i', videoPath,
-        '-frames:v', '1',
-        '-q:v', String(quality),
-        '-f', 'image2pipe',
-        '-vcodec', 'mjpeg',
-        'pipe:1',
-    ]);
+    const { captureInterval: interval, keyframesOnly } = config.ffmpeg;
+    try {
+        return await runFfmpeg(indexedFrameArgs(videoPath, offsetSeconds, quality, { interval, keyframesOnly }));
+    }
+    catch {
+        // Nothing sampled (ffmpeg may report that as a failure). A real problem fails here again.
+        return runFfmpeg(exactFrameArgs(videoPath, offsetSeconds, quality));
+    }
+}
+
+/** Run ffmpeg and return the frame it writes to stdout; throws when it fails or writes none. */
+async function runFfmpeg(args: string[]): Promise<Buffer> {
+    const ffmpeg = spawn(config.ffmpeg.path, args);
     const chunks: Buffer[] = [];
     let stderr = '';
     ffmpeg.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
     ffmpeg.stderr.on('data', (chunk) => {
         stderr += chunk.toString();
     });
-    await new Promise<void>((resolve, reject) => {
-        ffmpeg.on('close', (code) => {
-            if (code !== 0) {
-                reject(new Error(`ffmpeg exited with code ${code} extracting frame at ${offsetSeconds}s from ${videoPath}: ${stderr.trim()}`));
-            }
-            else {
-                resolve();
-            }
-        });
+    const code = await new Promise<number | null>((resolve, reject) => {
+        ffmpeg.on('close', resolve);
         ffmpeg.on('error', reject);
     });
-    const buffer = Buffer.concat(chunks);
-    if (buffer.length === 0) {
-        throw new Error(`ffmpeg produced no frame data at ${offsetSeconds}s from ${videoPath}: ${stderr.trim()}`);
+    if (code !== 0) {
+        throw new Error(`ffmpeg exited with code ${code} (${args.join(' ')}): ${stderr.trim()}`);
     }
-    return buffer;
+    const frame = Buffer.concat(chunks);
+    if (frame.length === 0) {
+        throw new Error(`ffmpeg produced no frame data (${args.join(' ')}): ${stderr.trim()}`);
+    }
+    return frame;
 }
 
 /**

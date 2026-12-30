@@ -6,8 +6,11 @@ import { extractFrameForScene } from './frame-extractor.js';
 
 const inflight = new Map<string, Promise<Buffer>>();
 
+/** Part of each file name. Raise it when extraction picks other frames, so older files go unused until swept. */
+const CACHE_VERSION = 2;
+
 function cachePathFor(id: string): string {
-    return path.join(config.cache.dir, `${id}.jpg`);
+    return path.join(config.cache.dir, `${id}.v${CACHE_VERSION}.jpg`);
 }
 
 /** Return the cached frame for `id`, or null if not cached — no DB or ffmpeg involved. */
