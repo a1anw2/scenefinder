@@ -2,17 +2,12 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
 import { config } from '../config/index.js';
+import { buildImageFileName, buildImageUrl } from '../image-name.js';
 import type { LanceDBClient } from '../pipeline/lancedb.js';
 import { generateEmbedding } from '../pipeline/embedding.js';
 import { formatTime } from '../utils/index.js';
 
-export function buildImageUrl(id: string): string {
-    const url = new URL(`/image/${id}`, config.server.publicUrl);
-    if (config.server.authToken) {
-        url.searchParams.set('token', config.server.authToken);
-    }
-    return url.toString();
-}
+export { buildImageUrl };
 
 /** Case-insensitive substring match of movie titles against indexed videos. */
 async function matchMovies(db: LanceDBClient, needle: string) {
@@ -124,20 +119,23 @@ export function registerSearchTool(server: McpServer, db: LanceDBClient) {
             const { results: rows, hasMore } = await db.searchScenesDeduped(embedding, limit, offset, undefined, videoPath);
             const results = rows.map((row) => {
                 const id = row.id as string;
+                const videoPath = row.video_path as string;
                 const startSeconds = row.start_seconds as number;
                 const endSeconds = row.end_seconds as number;
                 const offsetSeconds = row.offset_seconds as number;
                 const isRange = endSeconds - startSeconds > config.ffmpeg.captureInterval;
+                const imageFileName = buildImageFileName(videoPath, offsetSeconds);
                 return {
                     id,
-                    video_path: row.video_path as string,
+                    video_path: videoPath,
                     start_seconds: startSeconds,
                     end_seconds: endSeconds,
                     offset_seconds: offsetSeconds,
                     timestamp: formatTime(offsetSeconds),
                     ...(isRange ? { time_range: `${formatTime(startSeconds)} \u2013 ${formatTime(endSeconds)}` } : {}),
                     description: row.description as string,
-                    image_url: buildImageUrl(id),
+                    image_file: imageFileName,
+                    image_url: buildImageUrl(imageFileName),
                 };
             });
             return {

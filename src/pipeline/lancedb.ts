@@ -3,6 +3,10 @@ import * as lancedb from '@lancedb/lancedb';
 import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import {
+    parseImageFileName,
+    videoKeysMatchingSlug,
+} from '../image-name.js';
 import { config } from '../config/index.js';
 
 const STATUS_TABLE = 'ingest_status';
@@ -121,6 +125,30 @@ export class LanceDBClient {
             video_path: '__seed__',
             offset_seconds: 0,
         });
+        await this.ensureVectorIndex();
+    }
+
+    /**
+     * Build an IVF-PQ index on `vector` when the table has rows but no vector index yet. Skipped on
+     * an empty table until the first optimize/startup after data exists.
+     */
+    private async ensureVectorIndex(): Promise<void> {
+        if (!this.table) {
+            throw new Error('LanceDB table not initialized');
+        }
+        const indices = await this.table.listIndices();
+        if (indices.some((index) => index.name === 'vector_idx')) {
+            return;
+        }
+        const count = await this.table.countRows();
+        if (count === 0) {
+            return;
+        }
+        console.log(
+            `Building vector index on "${config.lancedb.tableName}" (${count} rows; first startup may take a while)...`,
+        );
+        await this.table.createIndex('vector');
+        console.log('Vector index ready.');
     }
 
     /**
@@ -443,10 +471,39 @@ export class LanceDBClient {
         return rows.length > 0 ? rows[0] : null;
     }
 
+    /** Resolve a human-readable image file name to a scene row, or null. */
+    async findSceneByImageFileName(
+        fileName: string,
+    ): Promise<Record<string, unknown> | null> {
+        const parsed = parseImageFileName(fileName);
+        if (!parsed || !this.table) {
+            return null;
+        }
+        const keys = videoKeysMatchingSlug(
+            (await this.listVideos()).map((video) => video.videoPath),
+            parsed.slug,
+        );
+        if (keys.length !== 1) {
+            return null;
+        }
+        const escapedPath = keys[0].replace(/'/g, "''");
+        const rows = await this.table
+            .query()
+            .where(`video_path = '${escapedPath}'`)
+            .toArray();
+        for (const row of rows) {
+            if (Math.round(row.offset_seconds as number) === parsed.seconds) {
+                return row;
+            }
+        }
+        return null;
+    }
+
     async optimize() {
         if (!this.table) {
             throw new Error('LanceDB table not initialized');
         }
+        await this.ensureVectorIndex();
         // No deleteUnverified: it is only safe when no other process is reading the dataset, and
         // the shared-connection search server (daemon) may be mid-query. cleanupOlderThan is kept
         // ~10 minutes in the past so versions younger than that — including the one an in-flight

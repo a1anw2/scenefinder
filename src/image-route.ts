@@ -1,5 +1,9 @@
-/** Serves the frame for a scene or a line of dialogue at /image/:id. The caller checks auth. */
+/** Serves the frame for a scene or a line of dialogue at /image/:fileName. The caller checks auth. */
 import type http from 'node:http';
+import {
+    parseImageFileName,
+    videoKeysMatchingSlug,
+} from './image-name.js';
 import {
     extractAndCacheFrame,
     readCachedFrame,
@@ -8,9 +12,9 @@ import type { LanceDBClient } from './pipeline/lancedb.js';
 import type { DialogueStore } from './subtitles/dialogue-store.js';
 import type { Cue } from './subtitles/parse.js';
 
-const SAFE_ID = /^[A-Za-z0-9_-]+$/;
-/** `dlg_<uuid>_<line>`: a passage of dialogue and which of its lines to show. */
-const DIALOGUE_ID = /^(dlg_[0-9a-f-]+)_(\d+)$/;
+const SAFE_NAME = /^[A-Za-z0-9_.-]+$/;
+/** `dlg_<uuid>_<line>`: legacy dialogue ids. */
+const LEGACY_DIALOGUE_ID = /^(dlg_[0-9a-f-]+)_(\d+)$/;
 
 interface FrameTarget {
     videoKey: string;
@@ -18,8 +22,53 @@ interface FrameTarget {
     exact: boolean;
 }
 
-export function dialogueImageId(rowId: string, cueIndex: number): string {
-    return `${rowId}_${cueIndex}`;
+async function collectVideoKeys(
+    db: LanceDBClient,
+    dialogue: DialogueStore | null,
+): Promise<string[]> {
+    const keys = new Set((await db.listVideos()).map((video) => video.videoPath));
+    if (dialogue) {
+        for (const status of (await dialogue.listStatus()).values()) {
+            keys.add(status.videoPath);
+        }
+    }
+    return [...keys];
+}
+
+async function findTargetByFileName(
+    fileName: string,
+    db: LanceDBClient,
+    dialogue: DialogueStore | null,
+): Promise<FrameTarget | null> {
+    const parsed = parseImageFileName(fileName);
+    if (!parsed) {
+        return null;
+    }
+    await db.refreshTable();
+    await dialogue?.refresh();
+    const matches = videoKeysMatchingSlug(
+        await collectVideoKeys(db, dialogue),
+        parsed.slug,
+    );
+    if (matches.length !== 1) {
+        return null;
+    }
+    const videoKey = matches[0];
+    const scene = await db.findSceneByImageFileName(fileName);
+    if (scene) {
+        return {
+            videoKey: scene.video_path as string,
+            offsetSeconds: scene.offset_seconds as number,
+            exact: false,
+        };
+    }
+    const dialogueOffset = await dialogue?.findFrameOffset(
+        videoKey,
+        parsed.seconds,
+    );
+    return dialogueOffset != null
+        ? { videoKey, offsetSeconds: dialogueOffset, exact: true }
+        : null;
 }
 
 async function findTarget(
@@ -27,13 +76,16 @@ async function findTarget(
     db: LanceDBClient,
     dialogue: DialogueStore | null,
 ): Promise<FrameTarget | null> {
-    const match = DIALOGUE_ID.exec(id);
-    // Rows indexed after startup must be servable without a restart, hence the refreshes.
-    if (match) {
+    const byName = await findTargetByFileName(id, db, dialogue);
+    if (byName) {
+        return byName;
+    }
+    const legacyDialogue = LEGACY_DIALOGUE_ID.exec(id);
+    if (legacyDialogue) {
         await dialogue?.refresh();
-        const row = await dialogue?.getById(match[1]);
+        const row = await dialogue?.getById(legacyDialogue[1]);
         const cue = row
-            ? (JSON.parse(row.cues_json) as Cue[])[Number(match[2])]
+            ? (JSON.parse(row.cues_json) as Cue[])[Number(legacyDialogue[2])]
             : undefined;
         return row && cue
             ? {
@@ -54,10 +106,11 @@ async function findTarget(
         : null;
 }
 
-function sendJpeg(res: http.ServerResponse, frame: Buffer) {
+function sendJpeg(res: http.ServerResponse, frame: Buffer, fileName: string) {
     res.writeHead(200, {
         'Content-Type': 'image/jpeg',
         'Content-Length': frame.length,
+        'Content-Disposition': `inline; filename="${fileName}"`,
     });
     res.end(frame);
 }
@@ -68,17 +121,18 @@ export async function handleImageRequest(
     db: LanceDBClient,
     dialogue: DialogueStore | null,
 ) {
-    if (!SAFE_ID.test(id)) {
+    const fileName = decodeURIComponent(id);
+    if (!SAFE_NAME.test(fileName)) {
         res.writeHead(400).end('Invalid id');
         return;
     }
     try {
-        const cached = await readCachedFrame(id);
+        const cached = await readCachedFrame(fileName);
         if (cached) {
-            sendJpeg(res, cached);
+            sendJpeg(res, cached, fileName);
             return;
         }
-        const target = await findTarget(id, db, dialogue);
+        const target = await findTarget(fileName, db, dialogue);
         if (!target) {
             res.writeHead(404).end('Scene not found');
             return;
@@ -86,15 +140,16 @@ export async function handleImageRequest(
         sendJpeg(
             res,
             await extractAndCacheFrame(
-                id,
+                fileName,
                 target.videoKey,
                 target.offsetSeconds,
                 target.exact,
             ),
+            fileName,
         );
     } catch (err) {
         console.error(
-            `Failed to serve frame for ${id}:`,
+            `Failed to serve frame for ${fileName}:`,
             err instanceof Error ? err.message : String(err),
         );
         res.writeHead(500).end('Failed to extract frame');

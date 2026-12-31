@@ -1,6 +1,7 @@
 /** LanceDB tables for movie dialogue and for which movies have had their subtitles indexed. */
 import crypto from 'node:crypto';
 import * as lancedb from '@lancedb/lancedb';
+import type { Cue } from './parse.js';
 import type { DialogueChunk } from './chunk.js';
 import {
     mergeHits,
@@ -216,6 +217,28 @@ export class DialogueStore {
             .limit(1)
             .toArray();
         return (rows[0] as DialogueRow | undefined) ?? null;
+    }
+
+    /**
+     * Frame offset for a cue whose start time matches `seconds` (rounded) within one movie.
+     */
+    async findFrameOffset(
+        videoPath: string,
+        seconds: number,
+    ): Promise<number | null> {
+        const rows = await this.dialogue
+            .query()
+            .where(`video_path = ${quote(videoPath)}`)
+            .toArray();
+        for (const row of rows) {
+            const cues = JSON.parse(row.cues_json as string) as Cue[];
+            for (const cue of cues) {
+                if (Math.round(cue.startSeconds) === seconds) {
+                    return (cue.startSeconds + cue.endSeconds) / 2;
+                }
+            }
+        }
+        return null;
     }
 
     async search(

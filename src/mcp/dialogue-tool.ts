@@ -2,13 +2,12 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as z from 'zod';
 import { config } from '../config/index.js';
-import { dialogueImageId } from '../image-route.js';
+import { buildImageFileName, buildImageUrl } from '../image-name.js';
 import { generateEmbedding } from '../pipeline/embedding.js';
 import { bestCue, type DialogueHit } from '../subtitles/dialogue-search.js';
 import type { DialogueStore } from '../subtitles/dialogue-store.js';
 import type { Cue } from '../subtitles/parse.js';
 import { formatTime } from '../utils/index.js';
-import { buildImageUrl } from './search-tool.js';
 
 /** The one movie with dialogue whose key contains `needle`; throws when none or several do. */
 async function resolveMovie(
@@ -49,7 +48,10 @@ function toResult({ row, exact }: DialogueHit, query: string) {
         context: row.text,
         match: exact ? 'exact' : 'related',
         timing: row.sync,
-        image_url: buildImageUrl(dialogueImageId(row.id, index)),
+        image_file: buildImageFileName(row.video_path, line.startSeconds),
+        image_url: buildImageUrl(
+            buildImageFileName(row.video_path, line.startSeconds),
+        ),
     };
 }
 
